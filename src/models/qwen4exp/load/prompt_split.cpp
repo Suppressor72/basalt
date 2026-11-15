@@ -52,6 +52,7 @@ int split_plan(Context& context) {
             // an unlike tier beyond the alike prefix never joins a split: drop it before the link probes and
             // the pricing, so its slower link does not drag the together-bandwidth the price is built from
             // (split_cap counts the main card; the stages beyond it are the unlike tail)
+            const int split_cap = context.split_cap != nullptr ? *context.split_cap : 0;
             if (split_cap >= 1 && (int) pstages.size() > split_cap - 1)
                 pstages.resize((size_t) std::max(0, split_cap - 1));
             std::vector<int> devs = {0};
