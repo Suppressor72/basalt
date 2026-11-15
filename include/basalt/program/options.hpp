@@ -47,6 +47,10 @@ struct CommonOptions {
     std::vector<int> peer_devices;
     std::vector<double> peer_gbps;
     int peer_reserve_mib = 600;
+    /// --peer-cold-tail: the expert tiers fill strictly in order (tier 0 takes the hottest experts it fits, the
+    /// next tier only what remains, ...). The default spreads the hot set by bandwidth across the tiers, which
+    /// suits alike cards; on unlike tiers (a slow peer behind a fast one) it routes hot experts to the slow card.
+    bool peer_cold_tail = false;
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
     /// --rope-scaling, --rope-scale, --yarn-* ...: taken by the models that extend their context (basalt/model/rope_flags.hpp)

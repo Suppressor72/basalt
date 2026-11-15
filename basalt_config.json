@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "/home/greg/llm/models/Qwen3.8-FN-NVFP4-DQ8.basalt",
+      "gpu": "0,1",
+      "kv": "int8",
+      "max-context": 262144
+    }
+  ],
+  "engine": { "resident-experts": true },
+  "server": { "port": 8090 }
+}

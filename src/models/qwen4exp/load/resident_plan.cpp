@@ -124,7 +124,25 @@ int resident_plan(Context& context) {
                 ranked.push_back(pr);
                 bytes.push_back(basalt::core::PeerExperts::slot_bytes(pr.first));
             }
-        const std::vector<int> owner = basalt::program::spread_experts(bytes, rooms);
+        // --peer-cold-tail: the tiers fill in order, tier 0 (the first peer card) taking the hottest experts it
+        // fits and every later tier only the remainder, so a slow extra card never holds a hot expert the
+        // faster tiers could have taken. The default (spread by bandwidth) shares the hot set across tiers,
+        // which suits alike cards.
+        std::vector<int> owner;
+        if (o.peer_cold_tail) {
+            owner.assign(ranked.size(), -1);
+            std::vector<uint64_t> used(np, 0);
+            size_t at = 0;
+            for (size_t i = 0; i < np && at < ranked.size(); ++i) {
+                for (; at < ranked.size(); ++at) {
+                    if (used[i] + bytes[at] > rooms[i].bytes) break;
+                    owner[at] = (int) i;
+                    used[i] += bytes[at];
+                }
+            }
+        } else {
+            owner = basalt::program::spread_experts(bytes, rooms);
+        }
         int64_t held = xcache.slots();
         for (size_t i = 0; i < np; ++i) {
             std::vector<std::pair<int32_t, int32_t>> pick;
