@@ -124,16 +124,23 @@ int resident_plan(Context& context) {
                 ranked.push_back(pr);
                 bytes.push_back(basalt::core::PeerExperts::slot_bytes(pr.first));
             }
-        // --peer-cold-tail: the tiers fill in order, tier 0 (the first peer card) taking the hottest experts it
-        // fits and every later tier only the remainder, so a slow extra card never holds a hot expert the
+        // --peer-cold-tail: the tiers fill in bandwidth order (fastest first), each taking the hottest experts
+        // it fits and every later tier only the remainder, so a slow extra card never holds a hot expert the
         // faster tiers could have taken. The default (spread by bandwidth) shares the hot set across tiers,
-        // which suits alike cards.
+        // which suits alike cards. The tier list is the CLI order; sort a copy by gbps (desc), 0 = unknown
+        // counts as equal and keeps its relative position (stable).
         std::vector<int> owner;
         if (o.peer_cold_tail) {
+            std::vector<size_t> by_speed(np);
+            for (size_t i = 0; i < np; ++i) by_speed[i] = i;
+            std::stable_sort(by_speed.begin(), by_speed.end(), [&](size_t a, size_t b) {
+                return rooms[a].gbps > rooms[b].gbps;
+            });
             owner.assign(ranked.size(), -1);
             std::vector<uint64_t> used(np, 0);
             size_t at = 0;
-            for (size_t i = 0; i < np && at < ranked.size(); ++i) {
+            for (size_t k = 0; k < np && at < ranked.size(); ++k) {
+                const size_t i = by_speed[k];
                 for (; at < ranked.size(); ++at) {
                     if (used[i] + bytes[at] > rooms[i].bytes) break;
                     owner[at] = (int) i;
@@ -148,6 +155,13 @@ int resident_plan(Context& context) {
             std::vector<std::pair<int32_t, int32_t>> pick;
             for (size_t j = 0; j < ranked.size(); ++j)
                 if (owner[j] == (int) i) pick.push_back(ranked[j]);
+            // --peer-cold-tail: a tier the cascade left empty holds nothing; skip it rather than
+            // fail (fill() refuses an empty pick, which closes the tier and errors the start)
+            if (o.peer_cold_tail && pick.empty()) {
+                basalt::log::info("basalt generate", "peer GPU %d: holds none of the ranked experts (tier %zu of %zu)",
+                                  o.peer_devices[i], i + 1, np);
+                continue;
+            }
             if (!tier(i).fill(pick, err)) {
                 basalt::log::error("basalt generate", "%s", err.c_str());
                 return false;
