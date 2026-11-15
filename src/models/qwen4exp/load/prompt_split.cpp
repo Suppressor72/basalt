@@ -49,6 +49,11 @@ int split_plan(Context& context) {
         }
         if (off == nullptr && main_link_gbps <= 0) off = "a link probe failed";
         if (off == nullptr) {
+            // an unlike tier beyond the alike prefix never joins a split: drop it before the link probes and
+            // the pricing, so its slower link does not drag the together-bandwidth the price is built from
+            // (split_cap counts the main card; the stages beyond it are the unlike tail)
+            if (split_cap >= 1 && (int) pstages.size() > split_cap - 1)
+                pstages.resize((size_t) std::max(0, split_cap - 1));
             std::vector<int> devs = {0};
             for (const auto& st : pstages) devs.push_back(st->dev);
             split_host_gbps = probe_h2d_together_gbps(devs);
