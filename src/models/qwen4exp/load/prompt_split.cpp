@@ -28,7 +28,14 @@ int split_plan(Context& context) {
         if (off == nullptr) {
             std::vector<double> bw;
             for (int dev : o.peer_devices) bw.push_back((size_t) dev < chosen_cards.size() ? chosen_cards[(size_t) dev].mem_gbps : 0);
-            for (size_t j : basalt::program::prompt_split_order(bw)) {
+            // the unlike tail never joins a split: filter it out BEFORE probing or replicating the control
+            // vector, so a failing probe or upload on an excluded card cannot disable the fast pair's split
+            // and no replication allocations are left on it (split_cap counts the main card)
+            const int split_cap = context.split_cap != nullptr ? *context.split_cap : 0;
+            std::vector<size_t> join = basalt::program::prompt_split_order(bw);
+            if (split_cap >= 1 && (int) join.size() > split_cap - 1)
+                join.resize((size_t) std::max(0, split_cap - 1));
+            for (size_t j : join) {
                 auto st = std::make_unique<PromptStage>();
                 st->dev = o.peer_devices[j];
                 st->tier_at = j;
@@ -49,12 +56,8 @@ int split_plan(Context& context) {
         }
         if (off == nullptr && main_link_gbps <= 0) off = "a link probe failed";
         if (off == nullptr) {
-            // an unlike tier beyond the alike prefix never joins a split: drop it before the link probes and
-            // the pricing, so its slower link does not drag the together-bandwidth the price is built from
-            // (split_cap counts the main card; the stages beyond it are the unlike tail)
-            const int split_cap = context.split_cap != nullptr ? *context.split_cap : 0;
-            if (split_cap >= 1 && (int) pstages.size() > split_cap - 1)
-                pstages.resize((size_t) std::max(0, split_cap - 1));
+            // (the unlike tail was filtered from the candidate order before the per-stage probes above,
+            // so the together-probe below already covers only the cards a split may use)
             std::vector<int> devs = {0};
             for (const auto& st : pstages) devs.push_back(st->dev);
             split_host_gbps = probe_h2d_together_gbps(devs);
