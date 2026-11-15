@@ -83,12 +83,20 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     const bool peer_streamed_share = chosen_cards.size() >= 2 && basalt::program::cards_alike(chosen_cards[0], chosen_cards[1]);
     // the prompt-time layer split over the expert tier cards (PromptStage), and the most stages it may use, the main
     // card's included: every card on two cards or on three or more alike ones, none on three or more unlike cards
-    // until measured on such a set.  With --batch a read splits only while no slot decodes.
+    // until measured on such a set.  With --batch a read splits only while no slot decodes.  A slow (unlike) tier
+    // card that joins after a run of alike ones keeps the split over the alike prefix: the measured fast pair keeps
+    // its pipeline and the unlike card simply takes no prompt stage.
     bool split_want = o.serve && o.peer_device >= 1;
-    bool split_alike = true;
-    for (size_t i = 1; i < chosen_cards.size(); ++i)
-        split_alike = split_alike && basalt::program::cards_alike(chosen_cards[0], chosen_cards[i]);
-    const int split_cap = o.peer_devices.size() <= 1 ? 2 : split_alike ? (int) o.peer_devices.size() + 1 : 1;
+    int alike_tiers = 0;   // the leading peer cards as fast as the main one
+    for (size_t i = 1; i < chosen_cards.size(); ++i) {
+        if (!basalt::program::cards_alike(chosen_cards[0], chosen_cards[i])) break;
+        ++alike_tiers;
+    }
+    const bool split_alike = alike_tiers == (int) (chosen_cards.size() - 1);
+    const int split_cap = o.peer_devices.size() <= 1 ? 2
+        : split_alike ? (int) o.peer_devices.size() + 1
+        : alike_tiers >= 1 ? alike_tiers + 1
+        : 1;
     basalt::core::PeerExperts::set_min_scratch((size_t) basalt::kernels::moe_hit_grouped_scratch_bytes(basalt::kernels::cpu::MAXT * 10, basalt::kernels::cpu::H, basalt::kernels::cpu::FF));
     basalt::core::set_peer_portable(o.peer_device >= 1 || !o.layer_split.empty());   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
     // Chunks below this take the routed-only path with the peer card computing its experts' rows; from it on
