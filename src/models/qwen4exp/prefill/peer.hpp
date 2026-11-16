@@ -95,6 +95,7 @@ struct PeerStage {
         for (int i = 0; i < kBufs; ++i)
             if (cudaEventCreateWithFlags(&d2h[i], cudaEventDisableTiming) != cudaSuccess) { release(); return false; }
         ok = true;
+        win_begin();   // a stage created mid-chunk (stage_for's lazy emplace) still gets its window
         return true;
     }
     // queue `src` (on the peer) into `dst` (on the current device) behind `copy_stream`'s earlier work

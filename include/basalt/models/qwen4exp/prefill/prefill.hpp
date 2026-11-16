@@ -48,8 +48,10 @@ struct PrefillStats {
     int64_t count_host = 0;
     double ms_exposed_wait = 0;     ///< the gather/consumer blocked on copies not yet landed
     int64_t n_wait_cycles = 0;      ///< how often it had to wait at all
-    double d2h_ms[8] = {};          ///< PeerStage D2H busy windows (s): [0] primary peer, [1+] extra stages
+    double d2h_ms[8] = {};          ///< PeerStage D2H windows per DEVICE (busy time incl. waits)
     int64_t d2h_bytes[8] = {};      ///< bytes those windows carried (effective GB/s = bytes/ms)
+    int64_t count_peerstage[8] = {};  ///< copies that went through the pinned PeerStage hop, per device
+    int64_t count_rawpeer[8] = {};    ///< copies issued as raw cudaMemcpyPeerAsync, per device
 };
 
 }  // namespace basalt::prefill

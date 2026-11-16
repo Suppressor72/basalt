@@ -17,17 +17,19 @@ int Prefill::Run::Chunk::finish() {
         owner.stats_.experts_streamed += iss_streamed;
         owner.stats_.experts_dma += iss_dma;
     }
-    // instrumentation: the PeerStage D2H windows (same-device timing) for this chunk
-    if (m.peer_stage.win_copies > 0) {
+    // instrumentation: the PeerStage D2H windows (same-device timing) for this chunk, keyed by the
+    // stage's DEVICE (the byte counters key by device too; an earlier version keyed by creation
+    // order and misattributed windows to the wrong device's bytes)
+    if (m.peer_stage.win_copies > 0 && m.peer_stage.dev >= 0 && m.peer_stage.dev < 8) {
         const double ms = m.peer_stage.win_end_ms();
-        if (ms >= 0) owner.stats_.d2h_ms[0] += ms;
-        owner.stats_.d2h_bytes[0] += (int64_t) m.peer_stage.win_bytes;
+        if (ms >= 0) owner.stats_.d2h_ms[m.peer_stage.dev] += ms;
+        owner.stats_.d2h_bytes[m.peer_stage.dev] += (int64_t) m.peer_stage.win_bytes;
     }
-    for (size_t k = 0; k < run.extra_stages.size(); ++k)
-        if (run.extra_stages[k].second.win_copies > 0) {
-            const double ms = run.extra_stages[k].second.win_end_ms();
-            if (ms >= 0) owner.stats_.d2h_ms[k + 1] += ms;
-            owner.stats_.d2h_bytes[k + 1] += (int64_t) run.extra_stages[k].second.win_bytes;
+    for (auto& ds : run.extra_stages)
+        if (ds.second.win_copies > 0 && ds.first >= 0 && ds.first < 8) {
+            const double ms = ds.second.win_end_ms();
+            if (ms >= 0) owner.stats_.d2h_ms[ds.first] += ms;
+            owner.stats_.d2h_bytes[ds.first] += (int64_t) ds.second.win_bytes;
         }
     owner.stats_.tokens += T;
     core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);

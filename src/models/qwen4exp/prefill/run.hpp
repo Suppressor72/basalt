@@ -71,6 +71,8 @@ struct Prefill::Run {
         for (auto& ps : extra_stages)
             if (ps.first == dev) return ps.second;
         extra_stages.emplace_back(dev, PeerStage());
+        // a stage created mid-chunk missed the chunk-start win_begin: window from its first copy
+        // (setup() runs first; win_begin is idempotent pre-copy)
         return extra_stages.back().second;
     }
     std::vector<std::pair<int, PeerStage>> extra_stages;

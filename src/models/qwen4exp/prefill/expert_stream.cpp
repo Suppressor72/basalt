@@ -84,11 +84,14 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
         if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
         // the blob's own card: its stage's stream is bound to it (a PeerStage is one device)
         PeerStage& st = via_dev == remote_device ? m.peer_stage : chunk.run.stage_for(via_dev);
-        if (peer_async && st.setup(via_dev, (size_t) MAXBLOB()))
+        if (peer_async && st.setup(via_dev, (size_t) MAXBLOB())) {
             st.copy(m.stage_dev[sl], via, (size_t) lay.blob_bytes(l), m.copy);
-        else
+            if (via_dev >= 0 && via_dev < 8) ++owner.stats_.count_peerstage[via_dev];
+        } else {
             cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, via, via_dev,
                                  (size_t) lay.blob_bytes(l), m.copy);
+            if (via_dev >= 0 && via_dev < 8) ++owner.stats_.count_rawpeer[via_dev];
+        }
         if (via_dev >= 0 && via_dev < 8) {
             owner.stats_.bytes_tier[via_dev] += (int64_t) lay.blob_bytes(l);
             ++owner.stats_.count_tier[via_dev];

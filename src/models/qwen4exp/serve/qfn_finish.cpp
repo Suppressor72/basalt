@@ -134,9 +134,10 @@ void QfnRequest::report_request(const DoneCounts& dc) {
                     basalt::log::info("basalt serve", "prefill source: tier dev %d: %lld blobs, %.2f GiB; D2H window %.0f ms (%.1f GB/s)",
                                       d, (long long) ps.count_tier[d], (double) ps.bytes_tier[d] / 1073741824.0,
                                       ps.d2h_ms[d], (double) ps.d2h_bytes[d] / 1e9 / (ps.d2h_ms[d] / 1000.0));
-                else
-                    basalt::log::info("basalt serve", "prefill source: tier dev %d: %lld blobs, %.2f GiB (direct)",
-                                      d, (long long) ps.count_tier[d], (double) ps.bytes_tier[d] / 1073741824.0);
+                else if (ps.count_tier[d] > 0)
+                    basalt::log::info("basalt serve", "prefill source: tier dev %d: %lld blobs, %.2f GiB (%lld PeerStage, %lld raw)",
+                                      d, (long long) ps.count_tier[d], (double) ps.bytes_tier[d] / 1073741824.0,
+                                      (long long) ps.count_peerstage[d], (long long) ps.count_rawpeer[d]);
             }
             if (ps.count_host > 0)
                 basalt::log::info("basalt serve", "prefill source: host arena: %lld blobs, %.2f GiB",
