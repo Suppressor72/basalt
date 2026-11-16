@@ -246,3 +246,17 @@ Codex final agreement (both passes):
   prefill cost is real (~-50%) and its remedy is not yet identified. Smallest-measured-remedy rule
   applies: streams-with-joins for exposed blocking, targeted pinned complement only for a measured
   source-bandwidth limit, loan/chunk changes for repeated-pass costs.
+
+## Instrumentation results (runI3) — attribution resolved
+
+Per-request source dump (66,617-token prompt, 3,536 t/s):
+- tier 1 (5090): 90.29 GiB over 7,588 ms D2H busy = 4.7 GB/s effective (PeerStage pipeline cap;
+  the link does 13.8 d2d)
+- tier 2 (4090): 33.07 GiB driver-staged direct (no window; no P2P)
+- TOTAL 123.4 GiB = 2.2 passes over the full 56.2 GiB expert set for ONE prompt
+
+Dominant term: streamed bytes (each ~32K chunk re-streams nearly the whole distinct expert set;
+2-3 chunks → 2.2x). Second term: effective bandwidth (4.7 GB/s tier-1 vs the old 14.5 GB/s
+pinned H2D). Remedies now measurable:
+- kill re-streaming (source once per prompt, not per chunk) = the -45% lever
+- deepen PeerStage pipelining (more buffers/streams with a join) = 4.7 → 13.8 GB/s on tier 1
