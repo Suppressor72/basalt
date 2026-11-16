@@ -260,3 +260,28 @@ Dominant term: streamed bytes (each ~32K chunk re-streams nearly the whole disti
 pinned H2D). Remedies now measurable:
 - kill re-streaming (source once per prompt, not per chunk) = the -45% lever
 - deepen PeerStage pipelining (more buffers/streams with a join) = 4.7 → 13.8 GB/s on tier 1
+
+## Corrected attribution (Codex data review round 2) + agreed sequence
+
+The first instrumentation misindexed windows (creation order vs device): the printed 4.7 GB/s was
+tier-2 window bytes over tier-1 totals. Fixed (27cca8f1): device-keyed windows, setup()-started
+windows for lazy stages, PeerStage/raw branch counters, always-printed.
+
+Corrected (runI4): tier-1 90.29 GiB / 11.86 s window = 8.2 GB/s window rate (59% of link; copy-only
+unknown - window includes waits/idle). Tier-2 33.07 GiB (35.5 GB) / 11.89 s = 2.99 GB/s, at/above
+its measured 2.8 link reference - close to transport capability. Windows are NOT busy time and NOT
+critical-path proof (they overlap each other and compute).
+
+Codex verdict (agreed):
+- R1 dropped from first place (its justification was the misindexed number; headroom unmeasured).
+- "Reduce slow-source traffic first, prioritizing tier-2 bytes" - but a bounded tier-2 duplicate
+  experiment may beat a large R2 redesign to the punch.
+- Full-prompt main-card residency cannot fit (~56 GiB distinct set > 32 GB card); a bounded
+  prompt-lifetime retention pool (keyed by (layer,expert), prioritized by saved-transfer-per-byte,
+  protected from ring overwrites) is the smallest R2; layer-major scheduling is the full-elimination
+  candidate (major scheduler surgery - GDN/QSA/PLE/checkpoint state).
+- RAM-duplicate capacity = distinct covered set, not the 33 GiB cumulative; needs the pinned-source
+  preference rule (stream.cpp:30 selects tiers before checking pinning).
+- Sequence: (1) unique/repeated byte counters per chunk + retention capacity, (2) bounded
+  main-card retention vs bounded tier-2 duplicate - implement the smaller first, (3) cold ABBA
+  validation, (4) layer-major only if bounded remedies leave enough measured cost.

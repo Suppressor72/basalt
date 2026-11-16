@@ -130,12 +130,14 @@ void QfnRequest::report_request(const DoneCounts& dc) {
             const basalt::prefill::PrefillStats& ps = runtime_.sp.stats();
             for (int d = 0; d < 8; ++d) {
                 if (ps.count_tier[d] <= 0) continue;
+                if (ps.count_tier[d] <= 0) continue;
                 if (ps.d2h_ms[d] > 0.0)
-                    basalt::log::info("basalt serve", "prefill source: tier dev %d: %lld blobs, %.2f GiB; D2H window %.0f ms (%.1f GB/s)",
+                    basalt::log::info("basalt serve", "prefill source: tier dev %d: %lld blobs, %.2f GiB; D2H window %.0f ms (%.1f GB/s window rate); %lld PeerStage, %lld raw",
                                       d, (long long) ps.count_tier[d], (double) ps.bytes_tier[d] / 1073741824.0,
-                                      ps.d2h_ms[d], (double) ps.d2h_bytes[d] / 1e9 / (ps.d2h_ms[d] / 1000.0));
-                else if (ps.count_tier[d] > 0)
-                    basalt::log::info("basalt serve", "prefill source: tier dev %d: %lld blobs, %.2f GiB (%lld PeerStage, %lld raw)",
+                                      ps.d2h_ms[d], (double) ps.d2h_bytes[d] / 1e9 / (ps.d2h_ms[d] / 1000.0),
+                                      (long long) ps.count_peerstage[d], (long long) ps.count_rawpeer[d]);
+                else
+                    basalt::log::info("basalt serve", "prefill source: tier dev %d: %lld blobs, %.2f GiB; no window; %lld PeerStage, %lld raw",
                                       d, (long long) ps.count_tier[d], (double) ps.bytes_tier[d] / 1073741824.0,
                                       (long long) ps.count_peerstage[d], (long long) ps.count_rawpeer[d]);
             }
