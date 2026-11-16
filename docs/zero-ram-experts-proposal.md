@@ -285,3 +285,21 @@ Codex verdict (agreed):
 - Sequence: (1) unique/repeated byte counters per chunk + retention capacity, (2) bounded
   main-card retention vs bounded tier-2 duplicate - implement the smaller first, (3) cold ABBA
   validation, (4) layer-major only if bounded remedies leave enough measured cost.
+
+## Sequence step 1 complete (runI6): the retention decision data
+
+Request-delta instrumentation (66,617-token prompt, 3,534 t/s):
+- 17,956 unique experts streamed once = 41.12 GiB (the prompt's true distinct set)
+- 82.24 GiB REPEATED across the ~3 chunks = 67% of all tier traffic
+  - tier 1 (5090): 60.20 GiB repeats (of 90.29)
+  - tier 2 (4090): 22.05 GiB repeats (of 33.07) ~= 7.9 s at its 2.8 GB/s link
+- Both tiers 100% PeerStage, 0 raw copies (branch counters; old 'direct' label confirmed wrong)
+
+Decision math for step 2 (bounded duplicate vs bounded main-card retention):
+- Main-card retention pool: 41 GiB unique set > ~12-15 GiB available => partial coverage; the
+  repeats it absorbs come back at 8.4 GB/s window rate - but it also frees tier-1 D2H windows.
+- Tier-2 scoped retention (RAM duplicate of tier-2's streamed set): needs ~11 GiB (tier-2's
+  unique share ~ 33.07-22.05) pinned; removes 22.05 GiB of the slowest traffic entirely.
+- Both bounded; the smaller-viable-first rule picks by implementation risk, not just bytes:
+  the tier-2 duplicate reuses the complement machinery + needs Codex's source-selection rule;
+  main-card retention is new machinery (pool, protection from ring reuse, restoration).

@@ -166,6 +166,10 @@ void QfnRequest::report_request(const DoneCounts& dc) {
                                   (long long) ps.count_unique, (double) ps.bytes_unique / 1073741824.0,
                                   (double) rep / 1073741824.0,
                                   tier_all > 0 ? 100.0 * (double) rep / (double) tier_all : 0.0);
+                for (int d = 0; d < 8; ++d)
+                    if (ps.count_repeat[d] > 0)
+                        basalt::log::info("basalt serve", "prefill re-stream: tier dev %d: %lld repeat blobs, %.2f GiB",
+                                          d, (long long) ps.count_repeat[d], (double) ps.bytes_repeat[d] / 1073741824.0);
             }
         }
     if (runtime_.g.n_qsa_layers() > 0 && runtime_.ss.qsa_states[runtime_.ss.qsa_primary()].kv_mode == 1) {
