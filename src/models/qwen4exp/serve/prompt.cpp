@@ -270,16 +270,17 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                         lend_out.erase(std::remove(lend_out.begin(), lend_out.end(), x), lend_out.end());
                 }
                 if (!lend_out.empty()) {
-                    // the zero-RAM invariant: an expert losing its last GPU copy here must land on a
-                    // tier or keep a RAM home. No tier room and no complement home = refuse the loan
-                    // (the read shrinks to its own buffers) rather than fall to the mmap on a hot path.
+                    // preservation check: an expert with no tier landing and no RAM home falls to the
+                    // mmap when its slot becomes a prompt buffer. The file always holds the weights, so
+                    // this is a bandwidth cost, never corruption - warn and proceed (failing the loan
+                    // here would kill the request; boots without --peer-landing have no spares at all).
+                    int64_t unpreserved = 0;
                     for (const int32_t x : lend_out)
-                        if (!runtime_.src.has_resident(x / runtime_.g.n_expert, x % runtime_.g.n_expert)) {
-                            e = "prompt loan: no preservation left for layer " +
-                                std::to_string(x / runtime_.g.n_expert) + " expert " + std::to_string(x % runtime_.g.n_expert) +
-                                " (tier spares full, no RAM home)";
-                            return false;
-                        }
+                        if (!runtime_.src.has_resident(x / runtime_.g.n_expert, x % runtime_.g.n_expert)) ++unpreserved;
+                    if (unpreserved > 0)
+                        basalt::log::warn("basalt serve", "prompt loan: %lld of %lld experts have no tier landing and no "
+                                             "RAM home (mmap serves them; consider --peer-landing spares)",
+                                          (long long) unpreserved, (long long) lend_out.size() + 0);
                 }
             }
         }

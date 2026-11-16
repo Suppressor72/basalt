@@ -196,3 +196,28 @@ Net: the steady-state ~4.4-5.0K t/s vs the old ~5.5K t/s is the intrinsic price 
 sources (4090 share at 2.8 GB/s) minus what the RAM complement used to carry. Options if it ever
 matters: hybrid ranked complement (4-6 GiB, hottest streamed experts), or keep as-is (short
 prompts unaffected; 23 GiB RAM freed; Q4_K_XL enabled). Config restored to auto prefill.
+
+## Standard benchmark, zero-RAM exclusive (build 41068ee2)
+
+Two arms (single-pass, 550W cap):
+- runY (the LAN flag set: cold-tail + landing + exclusive + zero-RAM complement):
+  tg conv 393 / struct 655 / prose 315; pp16384 2,094; pp65536 4,194
+- runX (exclusive WITHOUT cold-tail/landing — a config error arm, kept as evidence):
+  tg conv 170 / struct 462 / prose 172; pp16384 3,671; pp65536 5,656
+  The spread layout put 4,494 experts on the 4090 (10.3 GiB): every decode hit there pays the
+  2.8 GB/s link → decode -55%. Cold-tail + landing are REQUIRED for exclusive mode, not optional.
+  Also surfaced: the loan-preservation refusal (P1-1 invariant) failed requests on this arm
+  (no spares exist without --peer-landing); downgraded to warn + mmap fallback (the file always
+  holds correct weights; failing a request for a bandwidth question was wrong).
+
+vs runV baseline (non-exclusive, full complement): decode within noise (conv +2.3%, struct -4.7%,
+prose -8.7% — prose's accept% also moved; speculative variance). DECODE IS NOT REGRESSED on the
+standard flag set.
+
+Prefill IS regressed: -52-56%. Attribution (from the counters): the baseline's speed was
+RAM-speed H2D from the page-locked complement (~20 GB/s). Zero-RAM replaces it with tier
+PeerStage staging; tier-1 (5090 P2P) is fine but tier-2 (4090, 2.8 GB/s + single-stream
+serialization) is slower than even runX's mmap path once the OS page cache warmed (53.5 GB of
+file reads at 5,656 t/s pp65536!). Options if deep-prompt prefill matters: hybrid ranked
+complement (4-6 GiB hottest streamed experts), or shrink tier-2's streamed share (place fewer
+distinct experts on the 4090 under cold-tail). LAN use (short prompts) unaffected.
