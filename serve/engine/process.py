@@ -536,6 +536,8 @@ class ProcessEngine:
             self.last.update(prompt_read=int(f[14]))
         if len(f) >= 16:                                  # experts read over PCIe
             self.last.update(offloaded=int(f[15]))
+        if len(f) >= 19:                                  # the offloaded split: peer tier / staged (host RAM) / further tiers
+            self.last.update(peer_served=int(f[16]), staged_served=int(f[17]), xpeer_served=int(f[18]))
         if REQUEST_LINES:
             self._echo_request()
 

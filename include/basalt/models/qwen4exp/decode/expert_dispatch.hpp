@@ -121,6 +121,8 @@ struct ExpertDispatch {
     /// Multi-GPU: the second GPU's tier.  Its experts are computed there instead of on the CPU (kind 2).
     PeerExperts* peer = nullptr;
     int64_t peer_entries = 0;      ///< routed entries the peer served in verify windows
+    int64_t staged_entries = 0;    ///< routed entries served from the staged share: host RAM copy -> staging (kind 1)
+    int64_t xpeer_entries = 0;     ///< routed entries the further peer tiers served locally (kind 3 + q)
     /// Set when `dispatch` could not produce an answer.  The loop itself has no error channel, so this is
     /// where a source failure surfaces: the driver checks it after `session_loop` returns rather than the
     /// engine computing from a half-filled `parts`.

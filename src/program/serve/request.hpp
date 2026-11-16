@@ -103,7 +103,8 @@ protected:
     // "12288 of 98179" when cancelled mid-read, the rate from what was read
     char read_txt[64]{};
     /// DONE's tier fields.
-    struct DoneCounts { int64_t hits = 0, lookups = 0, ram_blobs = 0, file_blobs = 0; double file_mb = 0; int64_t offloaded = 0; };
+    struct DoneCounts { int64_t hits = 0, lookups = 0, ram_blobs = 0, file_blobs = 0; double file_mb = 0; int64_t offloaded = 0;
+                        int64_t peer_served = 0, staged_served = 0, xpeer_served = 0; };
     int64_t yielded_at{};
     int yielded_slot{};
     int64_t turn_at{};

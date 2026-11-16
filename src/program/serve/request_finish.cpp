@@ -58,12 +58,13 @@ Flow Request::complete() {
         std::printf("ERR %s\n", msg.c_str());
     }
     if (!ram_out && yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
-    if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld\n",
+    if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld %lld %lld\n",
                 (long long) produced_n,
                 (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
                 (long long) resume, (long long) dc.hits, (long long) dc.lookups,
                 (long long) dc.ram_blobs, (long long) dc.file_blobs, dc.file_mb, (long long) read_n,
-                (long long) dc.offloaded);
+                (long long) dc.offloaded, (long long) dc.peer_served, (long long) dc.staged_served,
+                (long long) dc.xpeer_served);
     std::fflush(stdout);
     // no swap stays in flight between requests: the last round's copies land once the reply is out
     if (!tiers_settle()) {

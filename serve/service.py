@@ -1448,6 +1448,9 @@ class Service:
                                 "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
                                 if n and last.get("generated") and last.get("decode_ms") else None,
                                 "hit_rate": hit_rate, "pcie_share": pcie_share, "ssd_share": ssd_share,
+                                "tier_served": (last.get("peer_served") or 0) + (last.get("xpeer_served") or 0)
+                                    if last.get("peer_served") is not None or last.get("xpeer_served") is not None else None,
+                                "ram_served": last.get("staged_served"),
                                 "drafts_offered": last.get("drafts_offered"),
                                 "drafts_accepted": last.get("drafts_accepted"),
                                 "ttft_s": round(ttft, 2) if ttft is not None else None,

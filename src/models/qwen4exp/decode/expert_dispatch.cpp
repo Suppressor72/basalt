@@ -252,7 +252,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (kind[i] >= 0) {             // CUDA0, PCIe, or a peer result staged into this row below
                 if (kind[i] == 0) ++d.cache_hits;
                 else ++d.offload_entries;   // PCIe or another GPU
-                if (kind[i] == 2 && d.peer != nullptr) ++d.peer_entries;
+                // the tier split of the offloaded entries: 1 the staged share (host RAM copy -> staging), 2 the
+                // primary peer, 3 + q a further peer — each computed where its weights live
+                if (kind[i] == 1) ++d.staged_entries;
+                else if (kind[i] == 2 && d.peer != nullptr) ++d.peer_entries;
+                else if (kind[i] >= 3) ++d.xpeer_entries;
                 // multi-GPU: a direct peer launch is writing this row right now - zeroing it would race it;
                 // dec_batch: copy_rows_from_mapped_kernel already zeroes kind 0/1 rows on the GPU;
                 // ext: the GPU reads only the CPU rows

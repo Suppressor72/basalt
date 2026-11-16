@@ -41,6 +41,9 @@ Request::DoneCounts QfnRequest::done_counts() {
     req_hits = runtime_.drive.d.cache_hits - decode_hits0;
     req_look = (runtime_.drive.d.cache_hits + runtime_.drive.d.cache_admitted + runtime_.drive.d.cache_refused) - decode_look0;
     req_offload = runtime_.drive.d.offload_entries - offload0;
+    const int64_t req_peer = runtime_.drive.d.peer_entries - peer0;
+    const int64_t req_staged = runtime_.drive.d.staged_entries - staged0;
+    const int64_t req_xpeer = runtime_.drive.d.xpeer_entries - xpeer0;
     DoneCounts dc;
     dc.hits = req_hits;
     dc.lookups = req_look;
@@ -48,6 +51,9 @@ Request::DoneCounts QfnRequest::done_counts() {
     dc.file_blobs = runtime_.src.file_reads() - files0;
     dc.file_mb = (double) (runtime_.src.file_read_bytes() - file_bytes0) / 1e6;
     dc.offloaded = req_offload;
+    dc.peer_served = req_peer;
+    dc.staged_served = req_staged;
+    dc.xpeer_served = req_xpeer;
     return dc;
 }
 

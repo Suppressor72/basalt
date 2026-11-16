@@ -165,6 +165,7 @@ private:
     uint64_t file_bytes0{};
     int64_t decode_look0{};
     int64_t offload0{};
+    int64_t peer0{}, staged0{}, xpeer0{};
     int adapt_age{};
     bool applied_early{};
     JobRunner apply_thr{};

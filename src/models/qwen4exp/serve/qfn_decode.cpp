@@ -95,6 +95,9 @@ void QfnRequest::decode_stats_begin() {
     file_bytes0 = runtime_.src.file_read_bytes();
     decode_look0 = runtime_.drive.d.cache_hits + runtime_.drive.d.cache_admitted + runtime_.drive.d.cache_refused;
     offload0 = runtime_.drive.d.offload_entries;
+    peer0 = runtime_.drive.d.peer_entries;
+    staged0 = runtime_.drive.d.staged_entries;
+    xpeer0 = runtime_.drive.d.xpeer_entries;
     adapt_age = 2;   // loop tops since the last adaptive round
     applied_early = false;
 
