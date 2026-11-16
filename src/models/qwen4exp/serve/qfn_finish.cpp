@@ -125,6 +125,23 @@ void QfnRequest::report_request(const DoneCounts& dc) {
         basalt::log::info("basalt serve", "expert tiers: GPU %lld hits this request; since the start RAM %lld blobs, files %lld blobs "
                              "%.1f MB read", (long long) req_hits, (long long) runtime_.src.ram_reads(),
                      (long long) runtime_.src.file_reads(), (double) runtime_.src.file_read_bytes() / 1e6);
+        // prefill source instrumentation: per-tier streamed bytes and D2H busy windows this process
+        {
+            const basalt::prefill::PrefillStats& ps = runtime_.sp.stats();
+            for (int d = 0; d < 8; ++d) {
+                if (ps.count_tier[d] <= 0) continue;
+                if (ps.d2h_ms[d] > 0.0)
+                    basalt::log::info("basalt serve", "prefill source: tier dev %d: %lld blobs, %.2f GiB; D2H window %.0f ms (%.1f GB/s)",
+                                      d, (long long) ps.count_tier[d], (double) ps.bytes_tier[d] / 1073741824.0,
+                                      ps.d2h_ms[d], (double) ps.d2h_bytes[d] / 1e9 / (ps.d2h_ms[d] / 1000.0));
+                else
+                    basalt::log::info("basalt serve", "prefill source: tier dev %d: %lld blobs, %.2f GiB (direct)",
+                                      d, (long long) ps.count_tier[d], (double) ps.bytes_tier[d] / 1073741824.0);
+            }
+            if (ps.count_host > 0)
+                basalt::log::info("basalt serve", "prefill source: host arena: %lld blobs, %.2f GiB",
+                                  (long long) ps.count_host, (double) ps.bytes_host / 1073741824.0);
+        }
     if (runtime_.g.n_qsa_layers() > 0 && runtime_.ss.qsa_states[runtime_.ss.qsa_primary()].kv_mode == 1) {
         // KV streaming, cumulative over the process: blocks the selections named vs blocks read from RAM
         // (this device's owned ordinals; a split's other stages hold theirs)
