@@ -177,3 +177,22 @@ Validation plan (gate B): boot, confirm "experts live in ... RAM 0.0" AND
 "resident RAM: X.XX GiB" where X ~1.1 (places only), RSS delta ~-23 GiB; run the eviction probe
 (2x deep prompts), confirm tier landings + healthy TTFT (batched sync should recover most of the
 57% regression), output sanity, engine stability, ram_reads/file_reads near zero.
+
+## TTFT chunk-size experiment (post fa284078) — lever exhausted, attribution final
+
+Arms (same seeds, cold + warm, 3-GPU exclusive IQ4_XS zero-RAM):
+- arm1 auto (32,768 ceiling): cold 70.8K = 23.1s; warm 94.3K = 26.7s
+- arm2 --prefill 65536:       cold 70.8K = 21.7s; warm 94.3K = 23.2s
+- chunk boundaries in BOTH arms: ~28-32K tokens per chunk
+
+The flag did not change chunk size: the binding constraint is part_slots (the loan the main cache
+can size ring buffers with — "within what the expert cache can lend", help.cpp:144). Under the
+full RAM complement the lend region EXTENDED that loan ("the lent slots the RAM copy backs");
+under zero-RAM the loan is cache-bound, so ~28-32K is this path's ceiling. Stream-all is already
+active (chunks >= 6144 stream every distinct expert), so per-chunk tier streaming is inherent:
+each chunk re-stages its distinct experts once.
+
+Net: the steady-state ~4.4-5.0K t/s vs the old ~5.5K t/s is the intrinsic price of the tier
+sources (4090 share at 2.8 GB/s) minus what the RAM complement used to carry. Options if it ever
+matters: hybrid ranked complement (4-6 GiB, hottest streamed experts), or keep as-is (short
+prompts unaffected; 23 GiB RAM freed; Q4_K_XL enabled). Config restored to auto prefill.
