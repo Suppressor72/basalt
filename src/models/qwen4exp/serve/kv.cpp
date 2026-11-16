@@ -141,12 +141,15 @@ bool QfnRuntime::cache_regrow(std::string& e) {
         const int64_t l = j / g.n_expert, ex = j % g.n_expert;
         if (host_res[(size_t) j] >= 0) return false;
         if (src.complement_ready() && !src.has_resident(l, ex)) return false;
-        if (peer.valid() && peer.has(l, ex)) return false;
+        // a tier resident is a FINE regrow pick under the D2D refill (the tier fills the slot
+        // straight from its VRAM); only the host-copy fallback would strand it
+        if (peer.valid() && !peer.exclusive() && peer.has(l, ex)) return false;
         for (size_t q = 0; q < xpeers.size(); ++q)
-            if (xpeers[q] && xpeers[q]->valid() && xpeers[q]->has(l, ex)) return false;
+            if (xpeers[q] && xpeers[q]->valid() && !xpeers[q]->exclusive() && xpeers[q]->has(l, ex)) return false;
         return true;
     };
     std::vector<std::pair<int32_t, int32_t>> keep_out;
+    bool any_tier_fill = false;   // any regrow refill came D2D from a tier (adapt_stream, synced below)
     std::string ferr;
     for (const auto& [i, slot] : vram_evicted) {
         if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
@@ -164,7 +167,8 @@ bool QfnRuntime::cache_regrow(std::string& e) {
         if (pick < 0) continue;
         // the owning tier fills the slot directly (D2D, no host transit) when it holds the expert;
         // the host copy is the fallback for an expert no GPU holds
-        if (!fill_from_tier(slot, layer, pick % g.n_expert, adapt_stream)) {
+        bool via_tier = fill_from_tier(slot, layer, pick % g.n_expert, adapt_stream);
+        if (!via_tier) {
             const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
             if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr,
                     (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer))) {
@@ -173,6 +177,13 @@ bool QfnRuntime::cache_regrow(std::string& e) {
             }
         }
         host_res[(size_t) pick] = slot;
+        if (via_tier) any_tier_fill = true;
+    }
+    // the D2D refills run on adapt_stream, the host ones on stream 0: wait for both before the
+    // residency tables upload (a published slot whose bytes have not landed is a wrong answer)
+    if (any_tier_fill && cudaStreamSynchronize(adapt_stream) != cudaSuccess) {
+        e = "elastic KV: waiting for a tier refill failed: " + std::string(cudaGetErrorString(cudaGetLastError()));
+        return false;
     }
     vram_evicted.swap(keep_out);
     if (!xcache.sync_queued(ferr)) { e = "elastic KV: " + ferr; return false; }
@@ -457,8 +468,12 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
         const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (add - room)) / gran * gran);
         if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
         // exclusive zero-RAM: land the displaced on the tiers BEFORE the shrink destroys their
-        // only copies — D2D from the still-live main-card slots, spares first (fastest tier first)
-        if (peer.valid() && peer.exclusive()) {
+        // only copies — D2D from the still-live main-card slots, spares first (fastest tier first).
+        // ONLY when move_routed_below did not run: it swaps a hot expert into a retained slot and
+        // leaves the tail slot holding the HOT expert's weights while host_res still maps the cold
+        // one there — copying that slot would publish the cold expert with the hot one's weights.
+        // (multi_gpu boots disable move_routed_below entirely, but this must not depend on config.)
+        if (peer.valid() && peer.exclusive() && !kv_keep_routed) {
             const int64_t first_live = xcache.slots_after_shrink(keep);
             std::vector<int32_t> displaced;
             for (size_t i = 0; i < host_res.size(); ++i)

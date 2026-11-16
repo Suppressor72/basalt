@@ -382,14 +382,16 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
     std::set<size_t> taken;   // the round's victims
     for (const Swap& s : swaps) taken.insert((size_t) s.lout * g.n_expert + s.out);
     auto plan = [&](Swap s) -> bool {
-        // an expert only an exclusive tier holds is copied from that tier's VRAM; it needs a RAM place
-        // for the one it replaces. The owner is whichever tier holds it (0 = the primary peer).
-        int8_t owner = -1;
-        if (peer_excl && !src.has_resident(s.layer, s.in)) {
-            if (peer.valid() && peer.has(s.layer, s.in)) owner = 0;
-            else for (size_t q = 0; q < xpeers.size(); ++q)
-                if (xpeers[q] && xpeers[q]->valid() && xpeers[q]->has(s.layer, s.in)) { owner = (int8_t) (q + 1); break; }
-        }
+    // an expert only an exclusive tier holds is copied from that tier's VRAM; it needs a RAM place
+    // for the one it replaces. The owner is whichever tier holds it (0 = the primary peer).
+    // Under NON-exclusive boot the owner lookup is skipped (p2p=false) but an xpeers resident
+    // is still a promotion for reassignment purposes — handled by src_tier below.
+    int8_t owner = -1;
+    if (peer_excl && !src.has_resident(s.layer, s.in)) {
+        if (peer.valid() && peer.has(s.layer, s.in)) owner = 0;
+        else for (size_t q = 0; q < xpeers.size(); ++q)
+            if (xpeers[q] && xpeers[q]->valid() && xpeers[q]->has(s.layer, s.in)) { owner = (int8_t) (q + 1); break; }
+    }
         const bool p2p = owner >= 0;
         if (p2p && src.has_resident(s.layer, s.out)) {
             // a lent slot's expert keeps its RAM place, which the incoming one would not have: the layer's
@@ -421,11 +423,16 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
             }
         }
         if (p2p) tier_of(owner).hold(s.layer, s.in);
-        // promo: the incoming expert lives on a tier (the primary peer or, since the exclusive
-        // multi-tier work, any tier) — its tier slot is reassigned to the victim's at advance
-        const int src_tier = p2p ? (int) owner : (peer.valid() && peer.has(s.layer, s.in) ? 0 : -1);
+        // promo: the incoming expert lives on a tier — its tier slot is reassigned to the victim's
+        // at advance. Any tier counts, exclusive or not: a non-exclusive xpeers resident promoted
+        // to CUDA0 previously skipped reassignment (its tier copy stayed, duplicating the expert).
+        int8_t src_tier = -1;
+        if (p2p) src_tier = owner;
+        else if (peer.valid() && peer.has(s.layer, s.in)) src_tier = 0;
+        else for (size_t q = 0; q < xpeers.size(); ++q)
+            if (xpeers[q] && xpeers[q]->valid() && xpeers[q]->has(s.layer, s.in)) { src_tier = (int8_t) (q + 1); break; }
         xq.push_back({s.layer, s.in, s.out, s.lout, slot, off, xchg,
-                      src_tier >= 0, p2p, owner});
+                      src_tier >= 0, p2p, src_tier});
         return true;
     };
     const size_t n_base = std::min(swaps.size(), base);

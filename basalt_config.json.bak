@@ -1,0 +1,23 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "/home/greg/llm/models/Qwen3.8-FN-UD-IQ4_XS.basalt",
+      "gpu": "1,2,0",
+      "kv": "int8",
+      "max-context": 262144,
+      "parallel": 5,
+      "peer-cold-tail": true,
+      "peer-landing": true,
+      "slot-full-context": true,
+      "kv-max-mib": 8192,
+      "answer-room": 2048
+    }
+  ],
+  "engine": {
+    "resident-experts": true
+  },
+  "server": {
+    "port": 8090
+  }
+}

@@ -101,3 +101,24 @@ Accepted and implemented in this revision:
 Piece status: piece 1 (D2D sourcing, 3 sites + promo fix + pre-shrink landing) DONE, validating.
 Piece 2 (tier adapt without complement) pending. Piece 3 (zero-complement mode) pending, gated on
 a second Codex pass per the review's recommendation.
+
+## Codex review of piece 1 (commit 01ec1d6a) — 4 findings, all addressed
+
+- B1 (BLOCKER): header decl of exclusive_land_from_main never committed — working tree masked it.
+  FIXED: header included in this commit.
+- B2 (BLOCKER): landing pass after move_routed_below could copy a tail slot whose CONTENTS are the
+  hot expert while host_res maps the cold one there (move_routed_below updates tables but leaves
+  stale weights in the tail) — publishing the cold expert with the hot one's weights. FIXED: the
+  pre-shrink landing pass now requires !kv_keep_routed (the pass and move_routed_below are mutually
+  exclusive; multi_gpu boots already disable move_routed_below, but this must not depend on config).
+- M3: regrow's usable() rejected ALL tier residents, so with every expert on GPUs the refilled slots
+  could never repopulate (stranded capacity), and D2D refills on adapt_stream were never synced
+  (sync_queued waits stream 0). FIXED: exclusive tier residents are eligible picks (the D2D refill
+  covers them); added the adapt_stream sync before residency publish.
+- M4: promo still missed non-exclusive xpeers residents (owner lookup gated on peer_excl). FIXED:
+  src_tier lookup now runs for any tier regardless of exclusivity; the XSwap owner field carries it
+  (owner -1 still maps to the primary peer at advance).
+
+Codex also cleared: nfree front-swap logic, duplicate-ID handling, device-0-as-main convention
+(apply_gpus rewrites CUDA_VISIBLE_DEVICES), no double-run via peer_take, landed experts' host_res
+clearing (decode checks main residency before tiers), refill_issue stream handling.

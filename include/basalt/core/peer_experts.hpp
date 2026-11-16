@@ -74,6 +74,14 @@ public:
     /// free one it arrived through, when it had one) released. Synchronous by design — this is the
     /// rare path (KV eviction under exclusive), not the hot one.
     bool exclusive_place(const std::vector<std::pair<int32_t, int32_t>>& want, int64_t& moved, std::string& err);
+    /// Zero-RAM landing: the same transactional contract as exclusive_place, but the incoming
+    /// experts' bytes come D2D from their LIVE main-card slots (host_res maps expert -> xcache
+    /// slot), copied before the main cache shrinks and destroys them. A replacement's victim is
+    /// still preserved first (its own tier spare below, or a RAM place when none) — never evicted
+    /// to nowhere. Synchronous by design.
+    bool exclusive_land_from_main(const std::vector<int32_t>& experts, const int32_t* host_res,
+                                  int64_t n_expert, class ExpertCache& main, std::vector<int32_t>& landed,
+                                  std::string& err);
     /// Queues, in this order, a copy of a slot's blob into `out` and of `in` into the slot (both pinned, portable host
     /// memory); `read_wait` waits for those queued.
     void exchange_slot(int32_t slot, uint8_t* out, const uint8_t* in, uint64_t bytes);
