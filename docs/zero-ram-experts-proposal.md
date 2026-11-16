@@ -136,3 +136,25 @@ resident, so PeerExperts::adapt has no candidates by design - no code change nee
 config; the has_resident gate remains for the RAM-present case. B6 (kHasPlace contract): RAM
 places remain the victim-parking mechanism in this config; replaced only in piece 3 when the
 complement goes away (then the 480 places stay as transit pads by set_spares, sized independently).
+
+## Codex review of piece 2 (commit 325b4b40) — 3 findings, all addressed
+
+- P1-1 (silent corruption): the lend landing could copy a tail slot whose contents were the HOT
+  expert after move_routed_below's table swap (hot->retained, cold->tail, tail bytes stale).
+  multi_gpu (the guard inside move_routed_below) is layer-split-only, so expert-tier boots (ours)
+  DID run it in the prompt-loan path. FIXED: move_routed_below reports its moved count (new
+  moved_out param); the lend landing requires mrb_moved == 0 (mutually exclusive with trades,
+  matching the KV path's !kv_keep_routed guard).
+- P1-2 (silent corruption): split.again retakes had host_res restored without refilling their
+  slots (prompt scratch lives there); a second-tier landing would copy scratch and publish it as
+  the expert. Also, experts already preserved on a tier were not filtered, burning spares on
+  cross-tier duplicates. FIXED: retaken entries excluded + tier_of(l,e)<0 required to land.
+- P2 (TTFT regression): per-expert cudaStreamSynchronize serialized ~530 host waits per landing
+  batch (~57% TTFT regression measured: 26.7s vs ~17s at 92K). FIXED: reserve + enqueue the whole
+  batch, ONE sync, then publish res_/free_/landed. Codex's caveat accepted: batching alone may not
+  recover the full baseline (the added D2D preservation transfers are real bytes on the wire) —
+  remeasure and attribute honestly.
+
+Cleared by Codex: relayout ordering (relayout precedes the landing; no expert-byte overwrite),
+RAM lend-region fallback survival (separate host arena, device writes can't touch it),
+refill/publication ordering, p.dev<=0 guard, no promised-free-slot race with tier adapt.

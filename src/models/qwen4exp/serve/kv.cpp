@@ -56,7 +56,8 @@ void QfnRuntime::kv_ceiling_note() {
 // trade; the table is uploaded by the caller.  `why` names the taker for the log.  `lent_out`: entries whose
 // slots a loan still out holds (the prompt path's buffers, no expert), so their experts are copied from RAM.
 bool QfnRuntime::move_routed_below(int64_t first, const char* why, std::string& e,
-                                const std::vector<serve_loans::LentEntry>* lent_out) {
+                                const std::vector<serve_loans::LentEntry>* lent_out,
+                                int64_t* moved_out) {
 
     if (drive.d.usage.empty() || srcp != &src || !src.complement_ready() || multi_gpu || first <= 0 ||
         first >= xcache.slots())
@@ -100,6 +101,7 @@ bool QfnRuntime::move_routed_below(int64_t first, const char* why, std::string& 
             ++moved;
         }
     }
+    if (moved_out != nullptr) *moved_out = moved;
     if (moved > 0 && cudaStreamSynchronize(adapt_stream) != cudaSuccess) {
         e = std::string("moving experts out of the cache's tail: ") + cudaGetErrorString(cudaGetLastError());
         return false;

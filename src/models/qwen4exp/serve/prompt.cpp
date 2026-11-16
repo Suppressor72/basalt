@@ -209,10 +209,11 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             if (!refill_one(p, e)) return false;
         }
         const basalt::core::OnDevice on(p.dev);
+        int64_t mrb_moved = 0;
         if (beside && &p == &runtime_.pf_parts[0] && p.lent.empty()) {
             if (runtime_.ba_job) { runtime_.ba_thr.join(); runtime_.ba_job = false; }   // no adaptive copy lands in a slot it moves
             if (!runtime_.xq_drain()) { e = "an adaptive refill failed"; return false; }
-            if (!runtime_.move_routed_below(first, "prompt loan", e, &again)) return false;
+            if (!runtime_.move_routed_below(first, "prompt loan", e, &again, &mrb_moved)) return false;
             any = true;
         }
         if (want != p.sp->chunk() || first != p.first_now || p.sp->ring_depth() != ring_now) {
@@ -222,12 +223,21 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         // exclusive zero-RAM: preserve the about-to-be-lent experts on a tier FIRST — their slots
         // become prompt buffers and the tier landing is the only copy that survives (the lend
         // region's RAM backing is what this replaces). Same D2D op the KV path uses.
-        if (p.dev <= 0 && runtime_.peer.valid() && runtime_.peer.exclusive()) {
+        // NOT after a move_routed_below round that moved anything: its tail slots hold the HOT
+        // expert's weights while host_res maps the cold one there (identity hazard, see kv.cpp).
+        // And never for `again` retakes: split_loan restored their table entries without refilling
+        // their slots (they hold prompt scratch, not expert bytes) — their preservation was the
+        // tier landing of the loan that took them, or the RAM region; a re-land would copy scratch.
+        if (p.dev <= 0 && runtime_.peer.valid() && runtime_.peer.exclusive() && mrb_moved == 0) {
             std::vector<int32_t> lend_out;
+            std::vector<int8_t> retaken(runtime_.host_res.size(), 0);
+            for (const auto& [ri, rslot] : again) if ((size_t) ri < retaken.size()) retaken[(size_t) ri] = 1;
             for (int64_t l = p.lb; l < p.le; ++l)
                 for (int64_t ex = 0; ex < runtime_.g.n_expert; ++ex) {
                     const size_t i = (size_t) (l * runtime_.g.n_expert + ex);
-                    if (runtime_.host_res[i] >= first) lend_out.push_back((int32_t) i);
+                    if (runtime_.host_res[i] >= first && !retaken[i] &&
+                        runtime_.tier_of(l, ex) < 0)                 // a tier already preserves it
+                        lend_out.push_back((int32_t) i);
                 }
             if (!lend_out.empty()) {
                 const size_t nt = 1 + runtime_.xpeers.size();

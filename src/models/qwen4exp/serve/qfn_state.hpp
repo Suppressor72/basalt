@@ -414,7 +414,8 @@ private:
     int64_t kv_ceiling();
     void kv_ceiling_note() override;
     bool move_routed_below(int64_t first, const char* why, std::string& e,
-                           const std::vector<serve_loans::LentEntry>* lent_out = nullptr);
+                           const std::vector<serve_loans::LentEntry>* lent_out = nullptr,
+                           int64_t* moved_out = nullptr);
     bool kv_drain(std::string& e);
     bool cache_regrow(std::string& e);
     bool peer_take(const std::vector<int32_t>& off, std::string& e);

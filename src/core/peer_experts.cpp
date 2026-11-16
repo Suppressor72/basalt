@@ -935,41 +935,46 @@ bool PeerExperts::exclusive_land_from_main(const std::vector<int32_t>& experts, 
     if (!asleep_.empty()) { err = "peer experts: the tier is asleep"; return false; }
     apply_pending(true);
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    std::vector<int8_t> placed((size_t) res_.size(), 0);
     On on(device_);
-    // free spares first: the tier grows, nobody loses a home
-    size_t nfree = 0;
-    {
-        std::vector<int8_t> taken((size_t) cache_.slots(), 0);
-        for (const int32_t i : experts)
-            if (i >= 0 && (size_t) i < res_.size()) {
-                const int64_t l = i / n_expert, e = i % n_expert;
-                if (res_[(size_t) i] >= 0) continue;                     // already here
-                if (host_res[(size_t) i] < 0) continue;                  // not on the main card either: nothing to move
-                bool found = false;
-                for (size_t f = nfree; f < free_.size(); ++f) {
-                    const int32_t s = free_[f];
-                    if (s >= 0 && s < (int32_t) taken.size() && !taken[(size_t) s]) {
-                        // D2D from the live main-card slot, before the shrink destroys it
-                        if (!ck(cudaMemcpyPeerAsync(cache_.device_slot(s), device_,
-                                                     main.device_slot(host_res[(size_t) i]), 0,
-                                                     (size_t) lay.blob_bytes(l), refill_),
-                                "zero-RAM landing", err))
-                            return false;
-                        if (!ck(cudaStreamSynchronize(refill_), "zero-RAM landing", err)) return false;
-                        res_[(size_t) i] = s;
-                        taken[(size_t) s] = 1;
-                        std::swap(free_[nfree], free_[f]);   // keep the taken ones at the front
-                        ++nfree;
-                        landed.push_back(i);
-                        placed[(size_t) i] = 1;
-                        found = true;
-                        break;
-                    }
-                }
-                (void) e; (void) found;
+    // reserve + enqueue every landing first, ONE sync, then publish: the per-expert synchronize
+    // this replaced serialized a host wait per expert (measured ~57% TTFT regression on deep prompts)
+    struct Pending { int32_t expert, slot; };
+    std::vector<Pending> pend;
+    std::vector<int8_t> taken((size_t) cache_.slots(), 0);
+    for (const int32_t i : experts) {
+        if (i < 0 || (size_t) i >= res_.size()) continue;
+        if (res_[(size_t) i] >= 0) continue;                     // already here (dedup)
+        if (host_res[(size_t) i] < 0) continue;                  // not on the main card either: nothing to move
+        const int64_t l = i / n_expert;
+        bool found = false;
+        for (size_t f = 0; f < free_.size(); ++f) {
+            const int32_t s = free_[f];
+            if (s >= 0 && s < (int32_t) taken.size() && !taken[(size_t) s]) {
+                // D2D from the live main-card slot, before the shrink/loan destroys it
+                if (!ck(cudaMemcpyPeerAsync(cache_.device_slot(s), device_,
+                                             main.device_slot(host_res[(size_t) i]), 0,
+                                             (size_t) lay.blob_bytes(l), refill_),
+                        "zero-RAM landing", err))
+                    return false;
+                taken[(size_t) s] = 1;
+                pend.push_back({i, s});
+                found = true;
+                break;
             }
-        free_.erase(free_.begin(), free_.begin() + (ptrdiff_t) nfree);
+        }
+        (void) found;
+    }
+    if (!pend.empty()) {
+        if (!ck(cudaStreamSynchronize(refill_), "zero-RAM landing", err)) return false;
+        std::vector<int32_t> keep;
+        keep.reserve(free_.size());
+        for (const int32_t s : free_)
+            if (!(s >= 0 && s < (int32_t) taken.size() && taken[(size_t) s])) keep.push_back(s);
+        free_ = std::move(keep);
+        for (const Pending& x : pend) {
+            res_[(size_t) x.expert] = x.slot;
+            landed.push_back(x.expert);
+        }
     }
     resident_ = 0;
     for (const int32_t r : res_) if (r >= 0) ++resident_;
