@@ -142,9 +142,11 @@ bool QfnRuntime::cache_regrow(std::string& e) {
     auto usable = [&](int64_t j) {
         const int64_t l = j / g.n_expert, ex = j % g.n_expert;
         if (host_res[(size_t) j] >= 0) return false;
-        if (src.complement_ready() && !src.has_resident(l, ex)) return false;
-        // a tier resident is a FINE regrow pick under the D2D refill (the tier fills the slot
-        // straight from its VRAM); only the host-copy fallback would strand it
+        // no RAM-home gate: every expert has a fill source now — the host copy when one exists,
+        // the owning tier D2D (fill_from_tier below), or the mmap fallback. The old gate (only
+        // RAM-resident experts eligible) rejected EVERY expert under the places-only complement
+        // and stranded regrown capacity forever (the eviction records were discarded).
+        // non-exclusive tiers hold duplicates of RAM copies; exclusive tiers hold the sole copy
         if (peer.valid() && !peer.exclusive() && peer.has(l, ex)) return false;
         for (size_t q = 0; q < xpeers.size(); ++q)
             if (xpeers[q] && xpeers[q]->valid() && !xpeers[q]->exclusive() && xpeers[q]->has(l, ex)) return false;
@@ -468,14 +470,19 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
         // whole tail segments: everything from the first one at or past `keep` goes
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (add - room)) / gran * gran);
-        if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
+        // move_routed_below reports how many trades it actually made: a round that moved nothing
+        // leaves the tail slots truthful (host_res still matches their contents), so the tier
+        // landing below stays safe. A round that DID trade leaves stale tail contents — then the
+        // landing must not run (the identity hazard), and the mmap is the displaced experts' source.
+        int64_t mrb = 0;
+        if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e, nullptr, &mrb)) return false;
         // exclusive zero-RAM: land the displaced on the tiers BEFORE the shrink destroys their
         // only copies — D2D from the still-live main-card slots, spares first (fastest tier first).
         // ONLY when move_routed_below did not run: it swaps a hot expert into a retained slot and
         // leaves the tail slot holding the HOT expert's weights while host_res still maps the cold
         // one there — copying that slot would publish the cold expert with the hot one's weights.
         // (multi_gpu boots disable move_routed_below entirely, but this must not depend on config.)
-        if (peer.valid() && peer.exclusive() && !kv_keep_routed) {
+        if (peer.valid() && peer.exclusive() && mrb == 0) {
             const int64_t first_live = xcache.slots_after_shrink(keep);
             std::vector<int32_t> displaced;
             for (size_t i = 0; i < host_res.size(); ++i)

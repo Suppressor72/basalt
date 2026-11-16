@@ -159,9 +159,19 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     int64_t loan_lim = std::numeric_limits<int64_t>::max();
     if (beside) {
         loan_lim = runtime_.kLendCapDecoding;
-        // the RAM-backed slots are the cache's last ones: those still live after the KV took its share
+        // the RAM-backed slots are the cache's last ones: those still live after the KV took its share.
+        // Under the places-only complement (zero-RAM) the loan's preservation is TIER-backed instead:
+        // each lent expert lands in a tier spare (exclusive_land_from_main) or falls to the mmap, so
+        // the binding limit is the spare capacity of the tiers, not resident_lent_slots (which is 0
+        // and would clamp every concurrent read to 256-token chunks).
+        int64_t backed = runtime_.src.resident_lent_slots();
+        if (runtime_.src.complement_ready() && backed == 0 && runtime_.peer.valid() && runtime_.peer.exclusive()) {
+            backed = runtime_.peer.free_slots().size();
+            for (const auto& x : runtime_.xpeers)
+                if (x && x->valid()) backed += (int64_t) x->free_slots().size();
+        }
         if (runtime_.src.complement_ready())
-            loan_lim = std::min<int64_t>(loan_lim, std::max<int64_t>(0, runtime_.src.resident_lent_slots() -
+            loan_lim = std::min<int64_t>(loan_lim, std::max<int64_t>(0, backed -
                                                                          (runtime_.xcache.full_slots() - runtime_.xcache.slots())));
     }
     if (loan_lim != std::numeric_limits<int64_t>::max() && !runtime_.pf_parts.empty() && runtime_.pf_parts[0].first >= 0) {
@@ -259,7 +269,18 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                     for (const int32_t x : landed)
                         lend_out.erase(std::remove(lend_out.begin(), lend_out.end(), x), lend_out.end());
                 }
-                (void) 0;   // leftovers keep the RAM lend-region fallback below (not yet zero-RAM)
+                if (!lend_out.empty()) {
+                    // the zero-RAM invariant: an expert losing its last GPU copy here must land on a
+                    // tier or keep a RAM home. No tier room and no complement home = refuse the loan
+                    // (the read shrinks to its own buffers) rather than fall to the mmap on a hot path.
+                    for (const int32_t x : lend_out)
+                        if (!runtime_.src.has_resident(x / runtime_.g.n_expert, x % runtime_.g.n_expert)) {
+                            e = "prompt loan: no preservation left for layer " +
+                                std::to_string(x / runtime_.g.n_expert) + " expert " + std::to_string(x % runtime_.g.n_expert) +
+                                " (tier spares full, no RAM home)";
+                            return false;
+                        }
+                }
             }
         }
         for (int64_t l = p.lb; l < p.le; ++l)              // this participant's layers only
