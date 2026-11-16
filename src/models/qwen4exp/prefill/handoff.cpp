@@ -17,6 +17,18 @@ int Prefill::Run::Chunk::finish() {
         owner.stats_.experts_streamed += iss_streamed;
         owner.stats_.experts_dma += iss_dma;
     }
+    // instrumentation: the PeerStage D2H windows (same-device timing) for this chunk
+    if (m.peer_stage.win_copies > 0) {
+        const double ms = m.peer_stage.win_end_ms();
+        if (ms >= 0) owner.stats_.d2h_ms[0] += ms;
+        owner.stats_.d2h_bytes[0] += (int64_t) m.peer_stage.win_bytes;
+    }
+    for (size_t k = 0; k < run.extra_stages.size(); ++k)
+        if (run.extra_stages[k].second.win_copies > 0) {
+            const double ms = run.extra_stages[k].second.win_end_ms();
+            if (ms >= 0) owner.stats_.d2h_ms[k + 1] += ms;
+            owner.stats_.d2h_bytes[k + 1] += (int64_t) run.extra_stages[k].second.win_bytes;
+        }
     owner.stats_.tokens += T;
     core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
     if (owner.next_ != nullptr && owner.keep_last_ && c0 + T >= n) return 0;   // kept: its later layers run on this card next

@@ -100,6 +100,7 @@ struct PeerStage {
     // queue `src` (on the peer) into `dst` (on the current device) behind `copy_stream`'s earlier work
     void copy(void* dst, const void* src, size_t nbytes, cudaStream_t copy_stream) {
         const int b = n++ % kBufs;
+        win_bytes += (uint64_t) nbytes; ++win_copies;
         {
             const core::OnDevice od(dev);
             must(cudaStreamWaitEvent(stream, h2d[b], 0), "wait for the buffer's previous host-to-device copy");
@@ -109,6 +110,25 @@ struct PeerStage {
         must(cudaStreamWaitEvent(copy_stream, d2h[b], 0), "wait for the device-to-host copy");
         must(cudaMemcpyAsync(dst, buf[b], nbytes, cudaMemcpyHostToDevice, copy_stream), "host-to-device copy");
         must(cudaEventRecord(h2d[b], copy_stream), "record the host-to-device copy");
+    }
+    // instrumentation: the D2H stream's busy window for this chunk (same-device timing) and bytes
+    cudaEvent_t win0 = nullptr, win1 = nullptr;
+    uint64_t win_bytes = 0;      // D2H bytes since win_begin
+    int64_t win_copies = 0;
+    void win_begin() {   // (re)start the window: cheap, call per chunk
+        if (stream == nullptr) return;
+        const core::OnDevice od(dev);
+        if (win0 == nullptr) { cudaEventCreateWithFlags(&win0, cudaEventDefault); cudaEventCreateWithFlags(&win1, cudaEventDefault); }
+        cudaEventRecord(win0, stream);
+        win_bytes = 0; win_copies = 0;
+    }
+    double win_end_ms() {   // elapsed D2H-window ms (event recorded on the last copy's completion)
+        if (stream == nullptr || win0 == nullptr) return -1.0;
+        const core::OnDevice od(dev);
+        cudaEventRecord(win1, stream);
+        float ms = -1.0f;
+        if (cudaEventSynchronize(win1) == cudaSuccess && cudaEventElapsedTime(&ms, win0, win1) == cudaSuccess) return (double) ms;
+        return -1.0;
     }
     void release() {
         ok = false;

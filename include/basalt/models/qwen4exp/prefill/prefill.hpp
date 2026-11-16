@@ -39,6 +39,17 @@ struct PrefillStats {
     int64_t experts_cpu = 0;        ///< experts computed on the CPU pool instead of streamed
     double cpu_share = 0;           ///< the share of the streamed experts the CPU took last
     double ms_ple = 0;
+    // prefill source instrumentation (zero-RAM tier sourcing): bytes by source. tier copies are the
+    // PeerStage/peer paths (pdev != null); host is the pinned arena DMA; file reads fall under
+    // experts_dma's complement. Exposed wait: consumer time blocked on not-yet-landed slots.
+    int64_t bytes_tier[8] = {};     ///< streamed bytes per source device ordinal (0-7; -1 offset by dev+1)
+    int64_t count_tier[8] = {};
+    int64_t bytes_host = 0;         ///< pinned-arena H2D bytes
+    int64_t count_host = 0;
+    double ms_exposed_wait = 0;     ///< the gather/consumer blocked on copies not yet landed
+    int64_t n_wait_cycles = 0;      ///< how often it had to wait at all
+    double d2h_ms[8] = {};          ///< PeerStage D2H busy windows (s): [0] primary peer, [1+] extra stages
+    int64_t d2h_bytes[8] = {};      ///< bytes those windows carried (effective GB/s = bytes/ms)
 };
 
 }  // namespace basalt::prefill

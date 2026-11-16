@@ -61,6 +61,8 @@ bool Prefill::Run::Chunk::start_stream() {
     }
     chunk_stager_done.st = stream_all ? m.stager.get() : nullptr;
     peer_async = remote_device >= 0 && m.peer_stage.setup(remote_device, (size_t) MAXBLOB());
+    if (peer_async) m.peer_stage.win_begin();   // instrumentation: this chunk's D2H window
+    for (auto& ps : run.extra_stages) ps.second.win_begin();
     if (threaded_issue) {
         issuer = std::thread([this] {
             const core::OnDevice od(m.device);
@@ -88,9 +90,14 @@ bool Prefill::Run::Chunk::start_stream() {
                         st.copy(m.stage_dev[sl], en.pdev, bytes, m.copy);
                     else
                         cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, en.pdev, en.pdev_dev, bytes, m.copy);
+                    if (en.pdev_dev >= 0 && en.pdev_dev < 8) {
+                        owner.stats_.bytes_tier[en.pdev_dev] += (int64_t) bytes;
+                        ++owner.stats_.count_tier[en.pdev_dev];
+                    }
                     ++iss_dma;
                 } else if (en.job < 0) {
                     cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
+                    owner.stats_.bytes_host += (int64_t) bytes; ++owner.stats_.count_host;
                     ++iss_dma;
                 } else {
                     const uint8_t* hb = m.stager->wait(en.job);

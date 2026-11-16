@@ -128,6 +128,22 @@ int prefill(Context& context) {
                      ps.ms_total > 0 ? 1000.0 * (double) ps.tokens / ps.ms_total : 0.0, (long long) ps.experts_streamed,
                      (long long) ps.experts_dma, ps.ms_experts_host, (long long) ps.experts_resident,
                      (long long) ps.experts_cpu, ps.cpu_share, ps.ms_ple);
+        // prefill source instrumentation: per-tier streamed bytes + effective D2H bandwidth
+        for (int d = 0; d < 8; ++d) {
+            if (ps.count_tier[d] <= 0 && ps.d2h_bytes[d] <= 0) continue;
+            char line[192];
+            if (ps.d2h_ms[d] > 0.0)
+                std::snprintf(line, sizeof line, "prefill source: tier dev %d: %lld blobs, %.2f GiB streamed; D2H window %.0f ms (%.1f GB/s)",
+                              d, (long long) ps.count_tier[d], (double) ps.bytes_tier[d] / 1073741824.0,
+                              ps.d2h_ms[d], (double) ps.d2h_bytes[d] / 1e9 / (ps.d2h_ms[d] / 1000.0));
+            else
+                std::snprintf(line, sizeof line, "prefill source: tier dev %d: %lld blobs, %.2f GiB streamed (direct P2P)",
+                              d, (long long) ps.count_tier[d], (double) ps.bytes_tier[d] / 1073741824.0);
+            basalt::log::info("basalt generate", "%s", line);
+        }
+        if (ps.count_host > 0)
+            basalt::log::info("basalt generate", "prefill source: host arena: %lld blobs, %.2f GiB",
+                              (long long) ps.count_host, (double) ps.bytes_host / 1073741824.0);
     }
 
     // The last prompt token is the first verify window (T = 1).

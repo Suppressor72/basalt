@@ -89,11 +89,17 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
         else
             cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, via, via_dev,
                                  (size_t) lay.blob_bytes(l), m.copy);
+        if (via_dev >= 0 && via_dev < 8) {
+            owner.stats_.bytes_tier[via_dev] += (int64_t) lay.blob_bytes(l);
+            ++owner.stats_.count_tier[via_dev];
+        }
         ++owner.stats_.experts_dma;
     } else if (pinned) {
         // DMA straight from the page-locked arena: the copy stream only waits for the slot
         if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
         cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
+        owner.stats_.bytes_host += (int64_t) lay.blob_bytes(l);
+        ++owner.stats_.count_host;
         ++owner.stats_.experts_dma;
     } else {
         // copied to a pinned buffer by the stager (waits only if it is behind), then DMA
