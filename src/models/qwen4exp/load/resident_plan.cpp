@@ -254,6 +254,9 @@ int resident_plan(Context& context) {
     // the GPU cache's last slots are lent to the prompt path (and the elastic KV): their experts are kept in RAM too
     int64_t lend_from = -1;
     int64_t lend_chunk = o.prefill_chunk;
+    // exclusive zero-RAM: with every expert on the GPUs the lend region's RAM backing is pure
+    // duplication (the loan path preserves on tiers instead, exclusive_land_from_main).  Skip it:
+    // the complement then holds only the swap places, and a prompt reads from the tier residents.
     if (o.prefill_chunk > 0 && d_res != nullptr && xcache.slots() > 0) {
         int64_t chunk = o.prefill_chunk;
         const int64_t k = serve_loans::plan_lend(chunk, xcache, g, ss, o.prefill_auto, auto_ceiling,
@@ -398,6 +401,15 @@ int resident_plan(Context& context) {
                         peer_only_bytes += basalt::kernels::cpu::expert_layout().blob_bytes(l);
                     }
         }
+    }
+    // exclusive zero-RAM: every expert on the GPUs means the lend region's RAM backing is pure
+    // duplication (the loan path preserves on tiers instead, exclusive_land_from_main).  Drop the
+    // lend region so the complement holds only the swap places; prompts read from tier residents.
+    if (lend_from >= 0 && (uint64_t) (cache_fill_bytes + peer_only_bytes) >= expert_total_bytes) {
+        lend_from = -1;
+        lend_chunk = -1;
+        basalt::log::info("basalt generate", "every expert is on the GPUs: the prompt lend region stays in VRAM "
+                                             "(no RAM backing); the complement holds the swap places only");
     }
 
     context.measure_pinned_share = measure_pinned_share;

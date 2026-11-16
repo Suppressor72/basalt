@@ -158,3 +158,22 @@ complement goes away (then the 480 places stay as transit pads by set_spares, si
 Cleared by Codex: relayout ordering (relayout precedes the landing; no expert-byte overwrite),
 RAM lend-region fallback survival (separate host arena, device writes can't touch it),
 refill/publication ordering, p.dev<=0 guard, no promised-free-slot race with tier adapt.
+
+## Piece 3 — zero-complement mode, implemented as coverage-conditional lend-off
+
+Discovery: the zero-complement allocation path ALREADY EXISTS upstream ("a zero-size complement
+with spares still wants its arena ... bytes == 0 used to clear the spares too" — expert_source.cpp
+spare handling). The complement is zero-sized natively when (a) every expert is a GPU pair (full
+VRAM coverage) and (b) the prompt lend region is off (lend_from = -1 kills the region whose RAM
+backing is the complement's other half). So piece 3 needs no allocator change:
+
+- resident_plan.cpp: after open_peer(true) builds the tier-resident union, if
+  cache_fill_bytes + peer_only_bytes >= expert_total_bytes (full coverage), the lend region is
+  dropped with a log line. The complement then allocates ONLY the 480 swap places (~1.1 GiB).
+- Requires pieces 1+2 to be in place (they are): loan/KV preservation goes to tiers, refills
+  source D2D, regrow accepts tier residents. The mmap fallback stays as the safety net.
+
+Validation plan (gate B): boot, confirm "experts live in ... RAM 0.0" AND
+"resident RAM: X.XX GiB" where X ~1.1 (places only), RSS delta ~-23 GiB; run the eviction probe
+(2x deep prompts), confirm tier landings + healthy TTFT (batched sync should recover most of the
+57% regression), output sanity, engine stability, ram_reads/file_reads near zero.
