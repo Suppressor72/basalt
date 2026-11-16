@@ -82,20 +82,13 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
     if (via != nullptr) {
         if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-        // transport by topology (as the stream-all issuer): direct D2D with peer access, the
-        // pinned-host PeerStage hop without it. One destination stream, in-order completion.
-        int can = 0;
-        const bool direct = cudaDeviceCanAccessPeer(&can, m.device, via_dev) == cudaSuccess && can;
-        bool issued = false;
-        if (!direct && peer_async) {
-            PeerStage& st = via_dev == remote_device ? m.peer_stage : chunk.run.stage_for(via_dev);
-            if (st.setup(via_dev, (size_t) MAXBLOB())) { st.copy(m.stage_dev[sl], via, (size_t) lay.blob_bytes(l), m.copy); issued = true; }
-        }
-        if (!issued) {
-            const cudaError_t pr = cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, via, via_dev,
-                                                       (size_t) lay.blob_bytes(l), m.copy);
-            if (pr != cudaSuccess) { err = "peer prefill copy: " + std::string(cudaGetErrorString(pr)); return false; }
-        }
+        // the blob's own card: its stage's stream is bound to it (a PeerStage is one device)
+        PeerStage& st = via_dev == remote_device ? m.peer_stage : chunk.run.stage_for(via_dev);
+        if (peer_async && st.setup(via_dev, (size_t) MAXBLOB()))
+            st.copy(m.stage_dev[sl], via, (size_t) lay.blob_bytes(l), m.copy);
+        else
+            cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, via, via_dev,
+                                 (size_t) lay.blob_bytes(l), m.copy);
         ++owner.stats_.experts_dma;
     } else if (pinned) {
         // DMA straight from the page-locked arena: the copy stream only waits for the slot

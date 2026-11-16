@@ -82,27 +82,12 @@ bool Prefill::Run::Chunk::start_stream() {
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l);
                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
                 if (en.pdev != nullptr) {
-                    // transport by topology: a tier the main card has P2P access to copies direct
-                    // (D2D, no host hop - the 5090 pair at 13.8 GB/s); a tier without it (the 4090,
-                    // chipset-limited) keeps the pinned-host PeerStage hop. One shared destination
-                    // stream either way: the group gather assumes in-order completion.
-                    int can = 0;
-                    const bool direct = cudaDeviceCanAccessPeer(&can, m.device, en.pdev_dev) == cudaSuccess && can;
-                    bool issued = false;
-                    if (!direct && peer_async) {
-                        PeerStage& st = en.pdev_dev == remote_device ? m.peer_stage : run.stage_for(en.pdev_dev);
-                        if (st.setup(en.pdev_dev, (size_t) MAXBLOB())) { st.copy(m.stage_dev[sl], en.pdev, bytes, m.copy); issued = true; }
-                    }
-                    if (!issued) {
-                        // the issuer thread never touched err before: report and stop the stream
-                        // rather than racing the reader's error channel
-                        const cudaError_t pr = cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, en.pdev, en.pdev_dev, bytes, m.copy);
-                        if (pr != cudaSuccess) {
-                            basalt::log::error("basalt", "peer prefill copy: %s", cudaGetErrorString(pr));
-                            a_stop.store(true, std::memory_order_release);
-                            return;
-                        }
-                    }
+                    // the blob's own card: its stage's stream is bound to it (a PeerStage is one device)
+                    PeerStage& st = en.pdev_dev == remote_device ? m.peer_stage : run.stage_for(en.pdev_dev);
+                    if (peer_async && st.setup(en.pdev_dev, (size_t) MAXBLOB()))
+                        st.copy(m.stage_dev[sl], en.pdev, bytes, m.copy);
+                    else
+                        cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, en.pdev, en.pdev_dev, bytes, m.copy);
                     ++iss_dma;
                 } else if (en.job < 0) {
                     cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
