@@ -51,6 +51,13 @@ struct CommonOptions {
     /// next tier only what remains, ...). The default spreads the hot set by bandwidth across the tiers, which
     /// suits alike cards; on unlike tiers (a slow peer behind a fast one) it routes hot experts to the slow card.
     bool peer_cold_tail = false;
+    /// --peer-landing: when elastic KV evicts experts from the main card, every expert tier (not only the primary
+    /// peer) takes its share of the displaced, so the evicted experts decode on a GPU tier instead of streaming
+    /// from RAM. Without it further tiers never take displaced experts (the original behavior).
+    bool peer_landing = false;
+    /// --kv-max-mib N: cap the sessions' backed KV together at N MiB; a request that would pass the cap waits
+    /// for other slots to park or end (the same refusal the expert-cache floor gives). 0: no cap.
+    int kv_max_mib = 0;
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
     /// --rope-scaling, --rope-scale, --yarn-* ...: taken by the models that extend their context (basalt/model/rope_flags.hpp)

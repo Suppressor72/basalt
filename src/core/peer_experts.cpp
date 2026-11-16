@@ -287,19 +287,23 @@ bool PeerExperts::read_until(int64_t m, std::string& err) {
     return ck(cudaEventSynchronize(marks_[(size_t) (m % (int64_t) marks_.size())]), "reading experts", err);
 }
 
-bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, std::string& err, bool exclusive) {
+bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, std::string& err, bool exclusive,
+                       const std::vector<int64_t>& spare_bytes) {
     const auto& lay = basalt::kernels::cpu::expert_layout();
     const int device = device_;
     const int64_t n_layers = n_layers_, n_expert = n_expert_;
     ExpertSource& src = *src_;
     On on(device);
-    if (pick.empty()) { err = "peer experts: no room or no expert left for the peer"; close(); return false; }
+    if (pick.empty() && spare_bytes.empty()) { err = "peer experts: no room or no expert left for the peer"; close(); return false; }
     std::vector<int64_t> sizes;
     for (const auto& pr : pick) sizes.push_back((int64_t) lay.blob_bytes(pr.first));
+    const int64_t picked = (int64_t) pick.size();
+    // spare slots open past the picks: empty at boot (zeroed with the arena), a landing's to take later
+    for (const int64_t b : spare_bytes) sizes.push_back(b);
     // in segments, so a sleep can give the slots' VRAM back and take it again at the same addresses
     cache_.set_segment_bytes(512ll << 20);
     const bool opened = lay.native ? cache_.open_sized(sizes, n_layers, n_expert, err)
-                                   : cache_.open((int64_t) pick.size(), n_layers, n_expert, (int64_t) lay.max_blob, err);
+                                   : cache_.open((int64_t) sizes.size(), n_layers, n_expert, (int64_t) lay.max_blob, err);
     if (!opened) { err = "peer experts: " + err; close(); return false; }
     // open() zeroes the arena with cudaMemset on the legacy stream, which is not ordered against the non-blocking
     // refill stream: wait for it, or the zeroing can land on top of the fills
@@ -328,13 +332,18 @@ bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, std
     }
     if (!ck(cudaStreamSynchronize(refill_), "fill", err)) { close(); return false; }
     progress.finish();
-    const auto& f0 = pick.front();
-    if (!cache_.verify_slot(res_[(size_t) (f0.first * n_expert + f0.second)], src.blob(f0.first, f0.second), err,
-                            (int64_t) lay.blob_bytes(f0.first))) {
-        err = "peer experts: " + err;
-        close();
-        return false;
+    if (!pick.empty()) {
+        const auto& f0 = pick.front();
+        if (!cache_.verify_slot(res_[(size_t) (f0.first * n_expert + f0.second)], src.blob(f0.first, f0.second), err,
+                                (int64_t) lay.blob_bytes(f0.first))) {
+            err = "peer experts: " + err;
+            close();
+            return false;
+        }
     }
+    // the spare tail: the slots past the picks are free for a landing (admit advanced over the picks only)
+    free_.clear();
+    for (int64_t s = picked; s < (int64_t) cache_.slots(); ++s) free_.push_back((int32_t) s);
     resident_ = (int64_t) pick.size();
     return true;
 }
@@ -749,28 +758,71 @@ bool PeerExperts::place(const std::vector<std::pair<int32_t, int32_t>>& want, in
     std::vector<int32_t> holder((size_t) cache_.slots(), -1);   // slot -> residency index
     for (size_t i = 0; i < res_.size(); ++i)
         if (res_[i] >= 0 && res_[i] < (int32_t) holder.size()) holder[(size_t) res_[i]] = (int32_t) i;
+    std::vector<int32_t> take_free;                             // free_ entries this round consumes
+    std::vector<int8_t> placed((size_t) res_.size(), 0);        // an expert lands at most once this round
+    std::vector<int8_t> slot_taken((size_t) cache_.slots(), 0); // a destination is claimed at most once
     std::vector<std::pair<int32_t, int32_t>> change;
-    for (const auto& [slot, i] : want)
-        if (slot >= 0 && slot < (int32_t) holder.size() && i >= 0 && (size_t) i < res_.size() && holder[(size_t) slot] != i)
+    for (const auto& [slot, i] : want) {
+        if (i < 0 || (size_t) i >= res_.size() || placed[(size_t) i]) continue;   // once per expert
+        // a spare slot first: this tier grows (no resident loses its home); the picks keep the front slots
+        bool landed_free = false;
+        if (slot < 0) {
+            for (size_t f = 0; f < free_.size(); ++f) {
+                const int32_t s = free_[f];
+                if (s >= 0 && s < (int32_t) slot_taken.size() && !slot_taken[(size_t) s] &&
+                        holder[(size_t) s] < 0 && res_[(size_t) i] < 0) {
+                    change.emplace_back(s, i);
+                    take_free.push_back((int32_t) f);
+                    slot_taken[(size_t) s] = 1;
+                    placed[(size_t) i] = 1;
+                    landed_free = true;
+                    break;
+                }
+            }
+        }
+        if (landed_free) continue;
+        if (slot >= 0 && slot < (int32_t) slot_taken.size() && !slot_taken[(size_t) slot] &&
+                holder[(size_t) slot] != i) {
             change.emplace_back(slot, i);
-    for (const auto& [slot, i] : change) {   // every expert leaving or changing slot stops being resident first
-        if (holder[(size_t) slot] >= 0) res_[(size_t) holder[(size_t) slot]] = kNotResident;
-        if (res_[(size_t) i] >= 0) res_[(size_t) i] = kNotResident;
+            slot_taken[(size_t) slot] = 1;
+            placed[(size_t) i] = 1;
+        }
     }
     const auto& lay = basalt::kernels::cpu::expert_layout();
     On on(device_);
+    // prevalidate every source first: an entry with no host blob must not clear anyone's residency
+    // or consume a spare (planning above is undone by simply not clearing it here)
+    std::vector<std::pair<int32_t, int32_t>> valid;
+    valid.reserve(change.size());
+    for (const auto& [slot, i] : change)
+        if (src_->blob(i / n_expert_, i % n_expert_) != nullptr) valid.push_back({slot, i});
+    for (const auto& [slot, i] : valid) {   // every expert leaving or changing slot stops being resident first
+        if (holder[(size_t) slot] >= 0) res_[(size_t) holder[(size_t) slot]] = kNotResident;
+        if (res_[(size_t) i] >= 0) res_[(size_t) i] = kNotResident;
+    }
     std::vector<std::pair<int32_t, int32_t>> done;
-    for (const auto& [slot, i] : change) {
+    for (const auto& [slot, i] : valid) {
         const int64_t l = i / n_expert_, e = i % n_expert_;
-        const uint8_t* b = src_->blob(l, e);
-        if (b == nullptr) continue;
-        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, refill_),
+        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), src_->blob(l, e), (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, refill_),
                 "place", err))
             return false;
         done.emplace_back(slot, i);
     }
     if (!ck(cudaStreamSynchronize(refill_), "place", err)) return false;
     for (const auto& [slot, i] : done) res_[(size_t) i] = slot;
+    // the free slots this round consumed are no longer free; only those that landed in `valid`
+    // (a null-blob entry leaves its spare untouched)
+    if (!take_free.empty()) {
+        std::vector<int8_t> in_valid((size_t) cache_.slots(), 0);
+        for (const auto& [slot, i] : valid) in_valid[(size_t) slot] = 1;
+        std::vector<int32_t> keep;
+        for (size_t f = 0; f < free_.size(); ++f)
+            if (!(free_[f] >= 0 && free_[f] < (int32_t) in_valid.size() && in_valid[(size_t) free_[f]]))
+                keep.push_back(free_[f]);
+        free_ = std::move(keep);
+    }
+    resident_ = 0;
+    for (const int32_t r : res_) if (r >= 0) ++resident_;   // recounted, not estimated
     std::fill(hold_.begin(), hold_.end(), 0);
     moved = (int64_t) done.size();
     return true;

@@ -49,9 +49,14 @@ public:
               ExpertSource& src, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, int reserve_mib,
               int64_t max_slots, std::string& err, bool exclusive = false);
     /// `open` in two steps, for several peers sharing out one ranking: `prepare` takes the card's buffers (no slots),
-    /// `fill` sizes the slots for exactly `pick` and copies those experts in.
+    /// `fill` sizes the slots for exactly `pick` and copies those experts in.  `spare_bytes`: capacities of empty
+    /// slots to open past the picks (physical at boot, filled only when a landing arrives); the picks keep the
+    /// front slots, the spares the tail.
     bool prepare(int device, ExpertSource& src, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, std::string& err);
-    bool fill(const std::vector<std::pair<int32_t, int32_t>>& pick, std::string& err, bool exclusive = false);
+    bool fill(const std::vector<std::pair<int32_t, int32_t>>& pick, std::string& err, bool exclusive = false,
+              const std::vector<int64_t>& spare_bytes = {});
+    /// The empty spare slots (device slot ids) this tier opened, that no landing has taken yet.
+    const std::vector<int32_t>& free_slots() const { return free_; }
     /// A tier whose owner keeps the experts' places and fills the slots itself: no expert source, no adaptation.
     /// `rows`: the pinned, portable, mapped host rows a share lands in; a share's activations are pinned, portable
     /// and mapped too.
@@ -193,6 +198,7 @@ private:
     ExpertCache cache_;
     ExpertSource* src_ = nullptr;
     std::vector<int32_t> res_;                        ///< [n_layers * n_expert] -> peer slot or -1
+    std::vector<int32_t> free_;                       ///< empty spare slots (device slot ids) no landing took yet
     std::vector<std::pair<int32_t, int32_t>> pending_;   ///< (residency index, slot) once the copies land
     FileExpertSource* fsrc_ = nullptr;                ///< set with --peer-exclusive
     std::vector<std::pair<int32_t, int32_t>> asleep_; ///< (residency index, slot) that `sleep` took out

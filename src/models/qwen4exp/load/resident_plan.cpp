@@ -131,12 +131,12 @@ int resident_plan(Context& context) {
         // which suits alike cards. The tier list is the CLI order; sort a copy by gbps (desc), 0 = unknown
         // counts as equal and keeps its relative position (stable).
         std::vector<int> owner;
+        std::vector<size_t> by_speed(np);           // tiers fastest-first (the cold-tail order; reused for spares)
+        for (size_t i = 0; i < np; ++i) by_speed[i] = i;
+        std::stable_sort(by_speed.begin(), by_speed.end(), [&](size_t a, size_t b) {
+            return rooms[a].gbps > rooms[b].gbps;
+        });
         if (o.peer_cold_tail) {
-            std::vector<size_t> by_speed(np);
-            for (size_t i = 0; i < np; ++i) by_speed[i] = i;
-            std::stable_sort(by_speed.begin(), by_speed.end(), [&](size_t a, size_t b) {
-                return rooms[a].gbps > rooms[b].gbps;
-            });
             owner.assign(ranked.size(), -1);
             std::vector<uint64_t> used(np, 0);
             size_t at = 0;
@@ -152,18 +152,51 @@ int resident_plan(Context& context) {
             owner = basalt::program::spread_experts(bytes, rooms);
         }
         int64_t held = xcache.slots();
+        // --peer-landing spare tail: the slowest tier opens its leftover room as empty slots, so KV-evicted
+        // experts land there and grow the tier instead of replacing anyone; sized by the max blob so any expert fits
+        std::vector<std::vector<int64_t>> spare(np);
+        if (o.peer_landing && np > 1) {
+            const auto& lay = basalt::kernels::cpu::expert_layout();
+            for (size_t k = 0; k < np; ++k) {
+                const size_t i = by_speed[np - 1 - k];   // slowest tier first; faster tiers only when room remains
+                uint64_t used = 0;
+                for (size_t j = 0; j < ranked.size(); ++j)
+                    if (owner[j] == (int) i) used += bytes[j];
+                uint64_t left = rooms[i].bytes > used ? rooms[i].bytes - used : 0;
+                // the physical arena already counts the picks; the spares take what room is left, VMM-rounded down
+                const uint64_t max_slot = lay.native ? 0 : (uint64_t) lay.max_blob;
+                const uint64_t sz = lay.native ? 0 : max_slot;
+                if (lay.native) {   // native layout: per-layer sizes differ; use the largest layer's blob
+                    uint64_t biggest = 0;
+                    for (int64_t l = 0; l < g.n_layers; ++l) biggest = std::max<uint64_t>(biggest, (uint64_t) lay.blob_bytes(l));
+                    left = left / biggest * biggest;   // whole max-size slots only
+                    for (uint64_t b = 0; b + biggest <= left && spare[i].size() < 65536; b += biggest)
+                        spare[i].push_back((int64_t) biggest);
+                } else if (sz > 0) {
+                    left = left / sz * sz;
+                    for (uint64_t b = 0; b + sz <= left && spare[i].size() < 65536; b += sz)
+                        spare[i].push_back((int64_t) sz);
+                }
+                if (!spare[i].empty()) {
+                    uint64_t spare_gib = 0;
+                    for (const int64_t b : spare[i]) spare_gib += (uint64_t) b;
+                    basalt::log::info("basalt generate", "peer GPU %d: %zu spare slots (%.1f GiB) for landings (tier %zu)",
+                                      o.peer_devices[i], spare[i].size(), (double) spare_gib / 1073741824.0, i + 1);
+                }
+            }
+        }
         for (size_t i = 0; i < np; ++i) {
             std::vector<std::pair<int32_t, int32_t>> pick;
             for (size_t j = 0; j < ranked.size(); ++j)
                 if (owner[j] == (int) i) pick.push_back(ranked[j]);
             // --peer-cold-tail: a tier the cascade left empty holds nothing; skip it rather than
-            // fail (fill() refuses an empty pick, which closes the tier and errors the start)
-            if (o.peer_cold_tail && pick.empty()) {
+            // fail — unless it opened spare slots, which fill() alone can host
+            if (o.peer_cold_tail && pick.empty() && spare[i].empty()) {
                 basalt::log::info("basalt generate", "peer GPU %d: holds none of the ranked experts (tier %zu of %zu)",
                                   o.peer_devices[i], i + 1, np);
                 continue;
             }
-            if (!tier(i).fill(pick, err)) {
+            if (!tier(i).fill(pick, err, o.peer_exclusive && o.peer_device >= 1 && o.resident_cpu_experts, spare[i])) {
                 basalt::log::error("basalt generate", "%s", err.c_str());
                 return false;
             }
@@ -330,12 +363,32 @@ int resident_plan(Context& context) {
     uint64_t peer_only_bytes = 0;
     if (o.resident_cpu_experts && o.peer_exclusive && o.peer_device >= 1) {
         if (!open_peer(true)) return 1;
-        for (int64_t l = 0; l < g.n_layers; ++l)
-            for (int64_t e = 0; e < g.n_expert; ++e)
-                if (peer.has(l, e)) {
-                    peer_only.emplace_back((int32_t) l, (int32_t) e);
-                    peer_only_bytes += basalt::kernels::cpu::expert_layout().blob_bytes(l);
-                }
+        // exclusive mode with several tiers: the union of every tier's residents, each expert once —
+        // the complement (RAM copy / spare places) is planned for experts NO GPU tier holds
+        auto tier_of = [&](size_t i) -> basalt::core::PeerExperts& { return i == 0 ? peer : *xpeers[i - 1]; };
+        const size_t nt = 1 + xpeers.size();
+        if (nt > 1) {
+            std::vector<int8_t> held((size_t) (g.n_layers * g.n_expert), 0);
+            for (size_t t = 0; t < nt; ++t) {
+                if (!tier_of(t).valid()) continue;
+                const std::vector<int32_t>& res = tier_of(t).residency();
+                for (size_t i = 0; i < res.size(); ++i)
+                    if (res[i] >= 0) held[i] = 1;
+            }
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e)
+                    if (held[(size_t) (l * g.n_expert + e)]) {
+                        peer_only.emplace_back((int32_t) l, (int32_t) e);
+                        peer_only_bytes += basalt::kernels::cpu::expert_layout().blob_bytes(l);
+                    }
+        } else {
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e)
+                    if (peer.has(l, e)) {
+                        peer_only.emplace_back((int32_t) l, (int32_t) e);
+                        peer_only_bytes += basalt::kernels::cpu::expert_layout().blob_bytes(l);
+                    }
+        }
     }
 
     context.measure_pinned_share = measure_pinned_share;
