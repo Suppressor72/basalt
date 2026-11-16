@@ -52,6 +52,10 @@ struct PrefillStats {
     int64_t d2h_bytes[8] = {};      ///< bytes those windows carried (effective GB/s = bytes/ms)
     int64_t count_peerstage[8] = {};  ///< copies that went through the pinned PeerStage hop, per device
     int64_t count_rawpeer[8] = {};    ///< copies issued as raw cudaMemcpyPeerAsync, per device
+    int64_t count_repeat[8] = {};     ///< tier streams of an expert this prompt ALREADY streamed (a prior chunk)
+    int64_t bytes_repeat[8] = {};
+    int64_t count_unique = 0;         ///< distinct experts this prompt streamed at least once
+    int64_t bytes_unique = 0;
 };
 
 }  // namespace basalt::prefill

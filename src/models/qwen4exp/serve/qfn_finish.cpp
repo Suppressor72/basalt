@@ -125,9 +125,23 @@ void QfnRequest::report_request(const DoneCounts& dc) {
         basalt::log::info("basalt serve", "expert tiers: GPU %lld hits this request; since the start RAM %lld blobs, files %lld blobs "
                              "%.1f MB read", (long long) req_hits, (long long) runtime_.src.ram_reads(),
                      (long long) runtime_.src.file_reads(), (double) runtime_.src.file_read_bytes() / 1e6);
-        // prefill source instrumentation: per-tier streamed bytes and D2H busy windows this process
+        // prefill source instrumentation: per-tier streamed bytes and D2H windows, THIS REQUEST
+        // (delta against the previous request's snapshot; stats accumulate until reset())
         {
-            const basalt::prefill::PrefillStats& ps = runtime_.sp.stats();
+            const basalt::prefill::PrefillStats& ps_all = runtime_.sp.stats();
+            const basalt::prefill::PrefillStats ps = [&]{
+                basalt::prefill::PrefillStats d = ps_all;
+                const basalt::prefill::PrefillStats& p0 = pf_stats_prev_;
+                for (int k = 0; k < 8; ++k) {
+                    d.bytes_tier[k] -= p0.bytes_tier[k]; d.count_tier[k] -= p0.count_tier[k];
+                    d.d2h_ms[k] -= p0.d2h_ms[k]; d.d2h_bytes[k] -= p0.d2h_bytes[k];
+                    d.count_peerstage[k] -= p0.count_peerstage[k]; d.count_rawpeer[k] -= p0.count_rawpeer[k];
+                }
+                d.bytes_host -= p0.bytes_host; d.count_host -= p0.count_host;
+                d.experts_streamed -= p0.experts_streamed; d.experts_dma -= p0.experts_dma;
+                return d;
+            }();
+            pf_stats_prev_ = ps_all;
             for (int d = 0; d < 8; ++d) {
                 if (ps.count_tier[d] <= 0) continue;
                 if (ps.count_tier[d] <= 0) continue;
@@ -144,6 +158,15 @@ void QfnRequest::report_request(const DoneCounts& dc) {
             if (ps.count_host > 0)
                 basalt::log::info("basalt serve", "prefill source: host arena: %lld blobs, %.2f GiB",
                                   (long long) ps.count_host, (double) ps.bytes_host / 1073741824.0);
+            if (ps.count_unique > 0) {
+                int64_t rep = 0, tier_all = 0;
+                for (int d = 0; d < 8; ++d) { rep += ps.bytes_repeat[d]; tier_all += ps.bytes_tier[d]; }
+                basalt::log::info("basalt serve", "prefill re-stream: %lld unique experts (%.2f GiB once), "
+                                 "%.2f GiB repeated across chunks (%.0f%% of tier traffic retention could avoid)",
+                                  (long long) ps.count_unique, (double) ps.bytes_unique / 1073741824.0,
+                                  (double) rep / 1073741824.0,
+                                  tier_all > 0 ? 100.0 * (double) rep / (double) tier_all : 0.0);
+            }
         }
     if (runtime_.g.n_qsa_layers() > 0 && runtime_.ss.qsa_states[runtime_.ss.qsa_primary()].kv_mode == 1) {
         // KV streaming, cumulative over the process: blocks the selections named vs blocks read from RAM

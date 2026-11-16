@@ -96,6 +96,18 @@ bool Prefill::Run::Chunk::start_stream() {
                     if (en.pdev_dev >= 0 && en.pdev_dev < 8) {
                         owner.stats_.bytes_tier[en.pdev_dev] += (int64_t) bytes;
                         ++owner.stats_.count_tier[en.pdev_dev];
+                        // unique-vs-repeat: was this expert already streamed by this prompt?
+                        const size_t ei = (size_t) en.l * (size_t) m.g->n_expert + (size_t) en.e;
+                        if (m.streamed_once.size() != (size_t) m.g->n_layers * (size_t) m.g->n_expert)
+                            m.streamed_once.assign((size_t) m.g->n_layers * (size_t) m.g->n_expert, 0);
+                        if (m.streamed_once[ei]) {
+                            ++owner.stats_.count_repeat[en.pdev_dev];
+                            owner.stats_.bytes_repeat[en.pdev_dev] += (int64_t) bytes;
+                        } else {
+                            m.streamed_once[ei] = 1;
+                            ++owner.stats_.count_unique;
+                            owner.stats_.bytes_unique += (int64_t) bytes;
+                        }
                     }
                     ++iss_dma;
                 } else if (en.job < 0) {

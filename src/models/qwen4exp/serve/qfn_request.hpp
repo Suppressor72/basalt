@@ -89,6 +89,7 @@ public:
 
 private:
     QfnRuntime& runtime_;
+    basalt::prefill::PrefillStats pf_stats_prev_{};   // request-delta baseline for the source instrumentation
     bool try_pair{};
     bool do_adapt{};
     bool adapt_ok{true};

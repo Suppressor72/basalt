@@ -132,6 +132,9 @@ struct Prefill::Impl {
     std::unique_ptr<PeerPrefill> pp;         // multi-GPU: the peer GPU's expert share (set_peer)
     bool peer_share = true;                  // set_peer_share
     core::PeerExperts* ring_peer = nullptr;  // --peer-exclusive: experts held only there are copied from its memory
+    // instrumentation: experts already streamed by THIS prompt (across chunks); a repeat costs a
+    // full re-transfer a retention pool or duplicate could have avoided
+    std::vector<uint8_t> streamed_once;
     // several exclusive tiers: each holds experts with no host copy, copied from its memory.
     // ring_peer stays the first of them (single-tier behavior unchanged); ring_extra the rest.
     std::vector<core::PeerExperts*> ring_extra;
