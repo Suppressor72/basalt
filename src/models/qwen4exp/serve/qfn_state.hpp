@@ -275,7 +275,7 @@ private:
     std::vector<int32_t> prof_rank{};
     bool adapt_fast{};
     float fast_decay{};
-    struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; };
+    struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; int8_t owner; };   // owner: the exclusive tier index the promoted expert lives on (p2p)
     bool peer_excl{};
     bool xq_across{};
     std::vector<XSwap> xq{};

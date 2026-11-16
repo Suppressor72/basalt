@@ -139,8 +139,12 @@ bool QfnRuntime::cache_regrow(std::string& e) {
     const int64_t live = xcache.slots();
     auto usable = [&](int64_t j) {
         const int64_t l = j / g.n_expert, ex = j % g.n_expert;
-        return host_res[(size_t) j] < 0 && (!src.complement_ready() || src.has_resident(l, ex)) &&
-               !(peer.valid() && peer.has(l, ex));
+        if (host_res[(size_t) j] >= 0) return false;
+        if (src.complement_ready() && !src.has_resident(l, ex)) return false;
+        if (peer.valid() && peer.has(l, ex)) return false;
+        for (size_t q = 0; q < xpeers.size(); ++q)
+            if (xpeers[q] && xpeers[q]->valid() && xpeers[q]->has(l, ex)) return false;
+        return true;
     };
     std::vector<std::pair<int32_t, int32_t>> keep_out;
     std::string ferr;
@@ -207,7 +211,10 @@ bool QfnRuntime::peer_take(const std::vector<int32_t>& off, std::string& e) {
     for (size_t oi = 0; oi < nt; ++oi) {
     const size_t t = order[oi];
     basalt::core::PeerExperts& pe = tier(t);
-    if (!pe.valid() || pe.exclusive() || pe.asleep()) continue;
+    if (!pe.valid() || pe.asleep()) continue;
+    // exclusive tiers take their landings through the transactional path (preserve victim -> RAM
+    // place -> copy -> commit); non-exclusive tiers use the plain place()
+    const bool excl = pe.exclusive();
     pe.apply_pending(true);
     const std::vector<int32_t>& pres = pe.residency();
     // a candidate another tier holds (resident or incoming) is not this tier's to take — except a
@@ -286,7 +293,7 @@ bool QfnRuntime::peer_take(const std::vector<int32_t>& off, std::string& e) {
             if (slot < 0) direct.emplace_back(slot, i);
         if (!direct.empty()) {
             int64_t moved = 0;
-            if (!pe.place(direct, moved, e)) { e = "elastic KV: " + e; return false; }
+            if (!(excl ? pe.exclusive_place(direct, moved, e) : pe.place(direct, moved, e))) { e = "elastic KV: " + e; return false; }
             if (moved > 0)
                 basalt::log::info("basalt serve", "elastic KV: tier 0 took %lld of the %zu displaced into its spare slots",
                                   (long long) moved, cand.size());
@@ -294,7 +301,7 @@ bool QfnRuntime::peer_take(const std::vector<int32_t>& off, std::string& e) {
         continue;
     }
     int64_t moved = 0;
-    if (!pe.place(want, moved, e)) { e = "elastic KV: " + e; return false; }
+    if (!(excl ? pe.exclusive_place(want, moved, e) : pe.place(want, moved, e))) { e = "elastic KV: " + e; return false; }
     if (moved > 0)
         basalt::log::info("basalt serve", "elastic KV: tier %zu took %lld of the %zu experts the KV moved off CUDA0 (%.1f ms)",
                           t, (long long) moved, cand.size(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count());

@@ -67,6 +67,13 @@ public:
     bool open_slots(const std::vector<int64_t>& slot_bytes, std::string& err);
     void admit(int64_t layer, int64_t expert, int32_t slot) { res_[(size_t) (layer * n_expert_ + expert)] = slot; }
     bool fill_slot(int32_t slot, const uint8_t* src, uint64_t bytes);
+    /// --peer-exclusive landing, between windows: `want` holds (slot or -1 for a free spare, expert).
+    /// Every step completes before the next: a replacement's victim is copied D2H to a reserved RAM
+    /// place and that home published (spare_land) BEFORE its slot is overwritten; the incoming expert
+    /// is copied H2D from the file source and only then committed resident, and its RAM place (the
+    /// free one it arrived through, when it had one) released. Synchronous by design — this is the
+    /// rare path (KV eviction under exclusive), not the hot one.
+    bool exclusive_place(const std::vector<std::pair<int32_t, int32_t>>& want, int64_t& moved, std::string& err);
     /// Queues, in this order, a copy of a slot's blob into `out` and of `in` into the slot (both pinned, portable host
     /// memory); `read_wait` waits for those queued.
     void exchange_slot(int32_t slot, uint8_t* out, const uint8_t* in, uint64_t bytes);

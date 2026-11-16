@@ -332,6 +332,7 @@ void QfnRuntime::xq_settle() {
 // `ranked`: the round's ranking already made (rank_swaps reads nothing xq_settle changes)
 bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
     xq_settle();
+    auto tier_of = [&](int8_t i) -> basalt::core::PeerExperts& { return i == 0 ? peer : *xpeers[(size_t) (i - 1)]; };
     std::vector<Swap> swaps;
     if (ranked != nullptr) swaps.swap(*ranked);
     else rank_swaps(swaps, xq_across);
@@ -350,8 +351,15 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
     std::set<size_t> taken;   // the round's victims
     for (const Swap& s : swaps) taken.insert((size_t) s.lout * g.n_expert + s.out);
     auto plan = [&](Swap s) -> bool {
-        // an expert only the peer holds is copied from its VRAM; it needs a RAM place for the one it replaces
-        const bool p2p = peer_excl && peer.has(s.layer, s.in) && !src.has_resident(s.layer, s.in);
+        // an expert only an exclusive tier holds is copied from that tier's VRAM; it needs a RAM place
+        // for the one it replaces. The owner is whichever tier holds it (0 = the primary peer).
+        int8_t owner = -1;
+        if (peer_excl && !src.has_resident(s.layer, s.in)) {
+            if (peer.valid() && peer.has(s.layer, s.in)) owner = 0;
+            else for (size_t q = 0; q < xpeers.size(); ++q)
+                if (xpeers[q] && xpeers[q]->valid() && xpeers[q]->has(s.layer, s.in)) { owner = (int8_t) (q + 1); break; }
+        }
+        const bool p2p = owner >= 0;
         if (p2p && src.has_resident(s.layer, s.out)) {
             // a lent slot's expert keeps its RAM place, which the incoming one would not have: the layer's
             // least-routed expert without one goes instead, if that is still a gain
@@ -381,9 +389,9 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
                 return false;
             }
         }
-        if (p2p) peer.hold(s.layer, s.in);
+        if (p2p) tier_of(owner).hold(s.layer, s.in);
         xq.push_back({s.layer, s.in, s.out, s.lout, slot, off, xchg,
-                      peer.valid() && peer.has(s.layer, s.in), p2p});
+                      peer.valid() && peer.has(s.layer, s.in), p2p, owner});
         return true;
     };
     const size_t n_base = std::min(swaps.size(), base);
@@ -428,6 +436,7 @@ bool QfnRuntime::xq_advance(bool wait) {
     if (xq_stage == 2) ver.flush_post_launch();
     const bool nowait = xq_stage == 2 && xq_words && !wait;
     if (!nowait) cudaEventSynchronize(adapt_ev);
+    auto tier_of = [&](int8_t i) -> basalt::core::PeerExperts& { return i == 0 ? peer : *xpeers[(size_t) (i - 1)]; };
     if (xq_stage == 1) {
         for (const XSwap& x : xq) {
             if (x.xchg && !src.spare_land(x.lout, x.out, x.off)) {
@@ -447,7 +456,7 @@ bool QfnRuntime::xq_advance(bool wait) {
         for (const XSwap& x : xq) {   // stream order keeps each behind its slot's eviction copy
             std::string perr;
             if (x.p2p) {
-                if (!peer.copy_to(x.layer, x.in, xcache.device_slot(x.slot), adapt_stream, perr)) {
+                if (!tier_of(x.owner).copy_to(x.layer, x.in, xcache.device_slot(x.slot), adapt_stream, perr)) {
                     basalt::log::error("basalt serve", "%s", perr.c_str());
                     return false;
                 }
@@ -529,10 +538,12 @@ bool QfnRuntime::xq_advance(bool wait) {
     } else {
         res_upload();
     }
-    for (const XSwap& x : xq) {   // a promoted expert's peer slot takes the one CUDA0 gave up, from any layer
+    for (const XSwap& x : xq) {   // a promoted expert's tier slot takes the one CUDA0 gave up, from any layer
         if (!x.promo) continue;
         std::string perr;
-        if (!peer.reassign(x.layer, x.in, x.lout, x.out, srcp->blob(x.lout, x.out), perr))
+        // owner -1 (the common non-exclusive case: the primary peer holds it) is tier 0
+        basalt::core::PeerExperts& owner_tier = x.owner > 0 ? tier_of(x.owner) : peer;
+        if (!owner_tier.reassign(x.layer, x.in, x.lout, x.out, srcp->blob(x.lout, x.out), perr))
             basalt::log::warn("basalt serve", "%s", perr.c_str());
     }
     xq.clear();

@@ -828,6 +828,101 @@ bool PeerExperts::place(const std::vector<std::pair<int32_t, int32_t>>& want, in
     return true;
 }
 
+bool PeerExperts::exclusive_place(const std::vector<std::pair<int32_t, int32_t>>& want, int64_t& moved, std::string& err) {
+    moved = 0;
+    if (fsrc_ == nullptr) { err = "peer experts: exclusive_place on a tier with a RAM copy (use place)"; return false; }
+    if (!asleep_.empty()) { err = "peer experts: the tier is asleep"; return false; }
+    FileExpertSource& fsrc = *fsrc_;
+    apply_pending(true);
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    std::vector<int32_t> holder((size_t) cache_.slots(), -1);
+    for (size_t i = 0; i < res_.size(); ++i)
+        if (res_[i] >= 0 && res_[i] < (int32_t) holder.size()) holder[(size_t) res_[i]] = (int32_t) i;
+    std::vector<int8_t> placed((size_t) res_.size(), 0);
+    std::vector<int8_t> slot_taken((size_t) cache_.slots(), 0);
+    struct Landed { int32_t slot, expert; uint64_t rel_off; bool release; };   // rel_off: incoming's RAM place to free
+    std::vector<Landed> landings;
+    On on(device_);
+    for (const auto& [slot, i] : want) {
+        if (i < 0 || (size_t) i >= res_.size() || placed[(size_t) i]) continue;
+        const int64_t l = i / n_expert_, e = i % n_expert_;
+        int32_t dst = slot;
+        uint64_t rel_off = 0;
+        bool release = false;
+        if (slot < 0) {   // a free spare: no victim, no preservation
+            bool found = false;
+            for (size_t f = 0; f < free_.size(); ++f) {
+                const int32_t s = free_[f];
+                if (s >= 0 && s < (int32_t) slot_taken.size() && !slot_taken[(size_t) s] && holder[(size_t) s] < 0) {
+                    dst = s; found = true; break;
+                }
+            }
+            if (!found) continue;
+        } else {
+            if (slot >= (int32_t) slot_taken.size() || slot_taken[(size_t) slot] || holder[(size_t) slot] == i) continue;
+            // preserve the victim FIRST: a RAM place of its own, its D2H copy landed and published,
+            // before its slot is touched. Without a place the landing is skipped (never evict to nowhere).
+            const int32_t victim = holder[(size_t) slot];
+            if (victim >= 0) {
+                uint64_t off = 0;
+                uint8_t* dst_host = fsrc.spare_take(l, off);
+                if (dst_host == nullptr) continue;
+                if (!ck(cudaMemcpyAsync(dst_host, cache_.device_slot(slot), (size_t) lay.blob_bytes(l),
+                                        cudaMemcpyDeviceToHost, refill_), "exclusive victim copy", err)) {
+                    fsrc.spare_return(l, off);
+                    return false;
+                }
+                if (!ck(cudaStreamSynchronize(refill_), "exclusive victim copy", err)) { fsrc.spare_return(l, off); return false; }
+                if (!fsrc.spare_land(l, victim % n_expert_, off)) { fsrc.spare_return(l, off); continue; }
+                res_[(size_t) victim] = kNotResident;
+            }
+        }
+        // the incoming expert: read from the file source (it has no RAM copy — that is the point),
+        // then H2D, then commit residency and release the RAM place it arrived through
+        const bool had_place = fsrc.has_resident(l, e);
+        uint64_t in_off = 0;
+        const uint8_t* src = fsrc.blob(l, e);   // complement/override, else the pack file (one-time read)
+        if (src == nullptr) continue;
+        if (had_place) {
+            uint8_t* place = fsrc.spare_take(l, in_off);
+            if (place != nullptr) {
+                if (src != place) std::memcpy(place, src, (size_t) lay.blob_bytes(l));
+                src = place;
+                release = true;
+                rel_off = in_off;
+            }
+        }
+        if (!ck(cudaMemcpyAsync(cache_.device_slot(dst), src, (size_t) lay.blob_bytes(l),
+                                cudaMemcpyHostToDevice, refill_), "exclusive landing", err)) {
+            if (release) fsrc.spare_return(l, rel_off);
+            return false;
+        }
+        if (!ck(cudaStreamSynchronize(refill_), "exclusive landing", err)) {
+            if (release) fsrc.spare_return(l, rel_off);
+            return false;
+        }
+        res_[(size_t) i] = dst;
+        slot_taken[(size_t) dst] = 1;
+        placed[(size_t) i] = 1;
+        if (release) (void) fsrc.spare_release(l, e);   // resident now: its RAM place joins the free ones
+        landings.push_back({dst, (int32_t) i, rel_off, release});
+        ++moved;
+    }
+    // consume the free slots that landed
+    if (!landings.empty()) {
+        std::vector<int8_t> used((size_t) cache_.slots(), 0);
+        for (const Landed& x : landings) used[(size_t) x.slot] = 1;
+        std::vector<int32_t> keep;
+        for (size_t f = 0; f < free_.size(); ++f)
+            if (!(free_[f] >= 0 && free_[f] < (int32_t) used.size() && used[(size_t) free_[f]]))
+                keep.push_back(free_[f]);
+        free_ = std::move(keep);
+    }
+    resident_ = 0;
+    for (const int32_t r : res_) if (r >= 0) ++resident_;
+    return true;
+}
+
 bool PeerExperts::sleep(std::string& err) {
     if (!asleep_.empty()) return true;
     if (fsrc_ != nullptr) { err = "peer experts: an exclusive tier has no RAM copy to come back from"; return false; }
