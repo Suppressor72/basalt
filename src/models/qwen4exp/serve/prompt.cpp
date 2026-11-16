@@ -219,6 +219,39 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             if (!p.sp->relayout(want, p.cache->device_slot(first), runtime_.part_bytes(p, first), e)) return false;
             p.first_now = first;
         }
+        // exclusive zero-RAM: preserve the about-to-be-lent experts on a tier FIRST — their slots
+        // become prompt buffers and the tier landing is the only copy that survives (the lend
+        // region's RAM backing is what this replaces). Same D2D op the KV path uses.
+        if (p.dev <= 0 && runtime_.peer.valid() && runtime_.peer.exclusive()) {
+            std::vector<int32_t> lend_out;
+            for (int64_t l = p.lb; l < p.le; ++l)
+                for (int64_t ex = 0; ex < runtime_.g.n_expert; ++ex) {
+                    const size_t i = (size_t) (l * runtime_.g.n_expert + ex);
+                    if (runtime_.host_res[i] >= first) lend_out.push_back((int32_t) i);
+                }
+            if (!lend_out.empty()) {
+                const size_t nt = 1 + runtime_.xpeers.size();
+                auto tier = [&](size_t k) -> basalt::core::PeerExperts& { return k == 0 ? runtime_.peer : *runtime_.xpeers[k - 1]; };
+                std::vector<size_t> order(nt);
+                for (size_t k = 0; k < nt; ++k) order[k] = k;
+                if (nt > 1)
+                    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                        const size_t na = a < runtime_.o.peer_gbps.size() ? a : 0, nb = b < runtime_.o.peer_gbps.size() ? b : 0;
+                        return runtime_.o.peer_gbps[na] > runtime_.o.peer_gbps[nb];
+                    });
+                for (size_t oi = 0; oi < nt && !lend_out.empty(); ++oi) {
+                    basalt::core::PeerExperts& pe = tier(order[oi]);
+                    if (!pe.valid() || pe.asleep()) continue;
+                    std::vector<int32_t> landed;
+                    if (!pe.exclusive_land_from_main(lend_out, runtime_.host_res.data(), runtime_.g.n_expert,
+                                                     *p.cache, landed, e))
+                        { e = "prompt loan: " + e; return false; }
+                    for (const int32_t x : landed)
+                        lend_out.erase(std::remove(lend_out.begin(), lend_out.end(), x), lend_out.end());
+                }
+                (void) 0;   // leftovers keep the RAM lend-region fallback below (not yet zero-RAM)
+            }
+        }
         for (int64_t l = p.lb; l < p.le; ++l)              // this participant's layers only
             for (int64_t ex = 0; ex < runtime_.g.n_expert; ++ex) {
                 const size_t i = (size_t) (l * runtime_.g.n_expert + ex);

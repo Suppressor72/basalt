@@ -122,3 +122,17 @@ a second Codex pass per the review's recommendation.
 Codex also cleared: nfree front-swap logic, duplicate-ID handling, device-0-as-main convention
 (apply_gpus rewrites CUDA_VISIBLE_DEVICES), no double-run via peer_take, landed experts' host_res
 clearing (decode checks main residency before tiers), refill_issue stream handling.
+
+## Piece 2 — loan preservation (B3), delivered; B5/B6 analysis
+
+The ram_reads climb traced to the PROMPT LOAN path, not tier adapt: lend() repurposes tail slots
+into prompt buffers while the expert's only copy (main cache, no tier duplicate under exclusive)
+survives solely in the RAM lend region. Fixed with the same D2D op as the KV path: the lend loop
+now lands the about-to-be-lent experts into tier spares FIRST (exclusive_land_from_main, fastest
+tier first); leftovers keep the RAM lend-region fallback (piece 3 removes it).
+
+B5 (tier-internal adapt import gating): under full VRAM coverage the r0 view masks every tier
+resident, so PeerExperts::adapt has no candidates by design - no code change needed for this
+config; the has_resident gate remains for the RAM-present case. B6 (kHasPlace contract): RAM
+places remain the victim-parking mechanism in this config; replaced only in piece 3 when the
+complement goes away (then the 480 places stay as transit pads by set_spares, sized independently).
