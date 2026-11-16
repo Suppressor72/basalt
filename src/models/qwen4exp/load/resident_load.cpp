@@ -154,7 +154,14 @@ int resident_load(Context& context) {
         basalt::core::LoadProgress::plan("ram", 0);
     }
     // the peer's swaps keep their experts in RAM or on a GPU, never only in the file
-    if (o.peer_exclusive && peer.valid() && srcp == &src && src.complement_ready()) peer.set_exclusive(&src);
+    if (o.peer_exclusive && peer.valid() && srcp == &src && src.complement_ready()) {
+        peer.set_exclusive(&src);
+        // several exclusive tiers share the one FileExpertSource: each tier's swaps follow the same
+        // preserve-victim protocol against the same spare-places pool
+        if (context.xpeers != nullptr)
+            for (size_t q = 0; q < context.xpeers->size(); ++q)
+                if ((*context.xpeers)[q] && (*context.xpeers)[q]->valid()) (*context.xpeers)[q]->set_exclusive(&src);
+    }
     return prompt_split(context);
 }
 

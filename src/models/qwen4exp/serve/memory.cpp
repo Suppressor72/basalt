@@ -229,8 +229,14 @@ int QfnRuntime::init_memory() {
                           (double) held / 1073741824.0);
     if (srcp == &src && src.complement_ready() && o.resident_budget == 0) {
         int64_t n_top = 0;
+        // do not top up a copy of an expert ANY exclusive tier already holds — with several tiers the
+        // primary-peer check alone would recreate the duplicates exclusive mode exists to avoid
         const uint64_t add = src.top_up(stages.empty() ? profile : profile_all, [&](int32_t l, int32_t e) {
-            return host_res[(size_t) l * g.n_expert + (size_t) e] >= 0 || (peer.valid() && peer.has(l, e));
+            if (host_res[(size_t) l * g.n_expert + (size_t) e] >= 0) return true;
+            if (peer.valid() && peer.has(l, e)) return true;
+            for (size_t q = 0; q < xpeers.size(); ++q)
+                if (xpeers[q] && xpeers[q]->valid() && xpeers[q]->has(l, e)) return true;
+            return false;
         }, o.resident_pin, n_top);
         if (add > 0) {
             basalt::platform::watch_resident_ram(true, src.resident_bytes() + add);

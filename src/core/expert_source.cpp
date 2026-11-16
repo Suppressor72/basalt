@@ -910,25 +910,43 @@ bool FileExpertSource::pin_cache_complement(
 
     const bool lend = lend_from_slot >= 0 && lend_from_slot < n_slots;
     uint64_t budget = std::numeric_limits<uint64_t>::max();
-    if (bytes > 0 || lend) {
+    if (bytes > 0 || lend || spare_bytes > 0) {
         // with a budget, the reading it was sized from - a second reading a few MB lower (the engine's own allocations,
         // the file cache) could fail a budget the first one had clamped.  (A budget that leaves experts to the files turns
-        // `lend` off.)
+        // `lend` off.)  Spare places alone (a zero-size complement, exclusive tiers that all fit) need the same
+        // safety check: their arena is real RAM even when no expert copy is.
         uint64_t physical = budget_physical;
         if (physical == 0 && !available_memory_bytes(physical)) {
             err = "FileExpertSource: cannot determine available RAM for the resident-memory safety check";
             return false;
         }
         budget = std::min(ram_tier_room(physical, headroom_bytes, pin), lend_cap);
-        if (bytes > budget) {
-            char message[320];
-            std::snprintf(message, sizeof message,
-                          "FileExpertSource: resident complement %.2f GiB exceeds available RAM (%.2f GiB) minus the "
-                          "%.0f GiB safety headroom",
-                          (double) bytes / 1073741824.0, (double) physical / 1073741824.0,
-                          (double) headroom_bytes / 1073741824.0);
-            err = message;
-            return false;
+        // the arena budget is total RAM room, independent of lending: complement AND spares must fit it
+        // (lend_cap is unlimited when lending is off, so it alone must not bound the spares)
+        const uint64_t arena_cap = std::min(budget, ram_tier_room(physical, headroom_bytes, pin));
+        if (bytes + spare_bytes > arena_cap) {
+            if (bytes > arena_cap) {
+                char message[320];
+                std::snprintf(message, sizeof message,
+                              "FileExpertSource: resident complement %.2f GiB exceeds available RAM (%.2f GiB) minus the "
+                              "%.0f GiB safety headroom",
+                              (double) bytes / 1073741824.0, (double) physical / 1073741824.0,
+                              (double) headroom_bytes / 1073741824.0);
+                err = message;
+                return false;
+            }
+            // keep the complement, fit what spares remain within the arena budget
+            uint64_t left = arena_cap - bytes;
+            for (auto it = spare_sizes.begin(); it != spare_sizes.end();) {
+                if (left < (uint64_t) it->first) { it = spare_sizes.erase(it); continue; }
+                const int64_t fit = (int64_t) (left / (uint64_t) it->first);
+                if (it->second > fit) it->second = fit;
+                left -= (uint64_t) it->second * (uint64_t) it->first;
+                if (left == 0 && std::next(it) != spare_sizes.end()) { it = spare_sizes.erase(std::next(it), spare_sizes.end()); break; }
+                ++it;
+            }
+            spare_bytes = 0;   // recount what the fitted sizes hold
+            for (const auto& [b, n] : spare_sizes) spare_bytes += (uint64_t) n * b;
         }
     }
     // The prompt path's lend region: its slots' experts are streamed from here during a prompt and copied back into
@@ -950,8 +968,11 @@ bool FileExpertSource::pin_cache_complement(
     }
 
     const uint64_t spare_at = bytes;
-    if (bytes == 0 || bytes + spare_bytes > budget) spare_sizes.clear();   // no room: swaps use exchange buffers
+    if (bytes + spare_bytes > budget) spare_sizes.clear();   // no room: swaps use exchange buffers
     else bytes += spare_bytes;
+    // a zero-size complement with spares still wants its arena: exclusive tiers whose experts all fit
+    // the GPUs have no duplicate copy to hold, but their swap victims still need free RAM places.
+    // (bytes == 0 used to clear the spares too, leaving the best-fitting configuration with no places.)
 
     // The experts the GPU cache was filled from sit in the file cache and the mapping; give them back first, so the
     // arena below does not have to reclaim them while the drive is being read.
