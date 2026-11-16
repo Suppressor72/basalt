@@ -138,6 +138,8 @@ public:
     /// --peer-exclusive: experts only `peer` holds have no host copy; the prompt path copies them from its memory
     /// through host staging into the ring.  Independent of set_peer.
     void set_ring_peer(core::PeerExperts* peer);
+    /// Several exclusive tiers: the further ones beyond set_ring_peer's first, copied the same way.
+    void set_ring_extra(std::vector<core::PeerExperts*> peers);
     /// A stage on another card than the main one: an expert with no pinned host copy that the cache on `device` holds
     /// (`res`: n_layers x n_expert slot or -1, read at every chunk) is copied from that card through host staging into
     /// the ring.  Null `res`: none.

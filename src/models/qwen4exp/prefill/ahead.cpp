@@ -36,8 +36,11 @@ void Prefill::Run::Chunk::copy_ahead(int64_t L) {
         if (c <= basalt::kernels::cpu::MAXT || m.host_res[(size_t) L * m.g->n_expert + e] >= 0) continue;
         if (ppc && ppc->peer && ppc->peer->has(L, e)) continue;
         if (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(L, e)) continue;
+        for (core::PeerExperts* rp : m.ring_extra)   // further exclusive tiers: no host copy
+            if (rp->exclusive() && rp->has(L, e)) { goto next_e; }
         if (!m.src->pinned(L, e)) continue;
         want.emplace_back(-c, e);
+        next_e:;
     }
     std::sort(want.begin(), want.end());
     const int b = (int) (L & 1);

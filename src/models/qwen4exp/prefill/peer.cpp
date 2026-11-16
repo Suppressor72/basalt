@@ -23,6 +23,12 @@ void Prefill::set_ring_peer(core::PeerExperts* peer) {
     impl_->ring_peer = peer != nullptr && peer->valid() ? peer : nullptr;
 }
 
+void Prefill::set_ring_extra(std::vector<core::PeerExperts*> peers) {
+    impl_->ring_extra.clear();
+    for (core::PeerExperts* p : peers)
+        if (p != nullptr && p->valid()) impl_->ring_extra.push_back(p);
+}
+
 void Prefill::set_ring_remote(const int32_t* res, const core::ExpertCache* cache, int device) {
     const bool on = res != nullptr && cache != nullptr && device >= 0;
     impl_->remote_res = on ? res : nullptr;

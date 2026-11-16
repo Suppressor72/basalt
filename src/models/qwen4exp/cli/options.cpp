@@ -120,10 +120,9 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu,
         basalt::log::error("basalt generate", "--peer-exclusive needs a second GPU (--gpu 0,1), --resident-experts and --serve");
         return 2;
     }
-    if (o.peer_exclusive && o.peer_devices.size() > 1) {
-        basalt::log::error("basalt generate", "--peer-exclusive runs with one expert tier card (--gpu 0,1)");
-        return 2;
-    }
+    // --peer-exclusive runs with several expert tiers too: every tier's experts live only in its VRAM
+    // (the complement is planned for experts NO tier holds, set_exclusive lands on each tier, the
+    // prompt path copies from any of them, and the KV's landings preserve their victims to RAM).
     // the peer tier is the second card's only user: a layer split would put a second engine part on it
     if (o.peer_device >= 1 && !o.layer_split.empty()) {
         basalt::log::error("basalt generate", "--peer-device cannot be combined with --layer-split (use one or the other)");

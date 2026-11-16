@@ -65,6 +65,15 @@ struct Prefill::Run {
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
+    // a PeerStage per source card: its stream and D2H copies are bound to ONE device, so a blob from
+    // a further exclusive tier must go through that tier's own stage, not the primary peer's
+    PeerStage& stage_for(int dev) {
+        for (auto& ps : extra_stages)
+            if (ps.first == dev) return ps.second;
+        extra_stages.emplace_back(dev, PeerStage());
+        return extra_stages.back().second;
+    }
+    std::vector<std::pair<int, PeerStage>> extra_stages;
 };
 
 struct Prefill::Run::Chunk {
@@ -130,7 +139,7 @@ struct Prefill::Run::Chunk {
     PeerPrefill* const ppc =
         m.pp && m.peer_share && (T <= m.pp->T_max || (stream_all && T <= m.pp->T_fp4)) ? m.pp.get() : nullptr;
     const bool peer_fp4 = ppc && stream_all && ppc->T_fp4 > 0;
-    struct StreamEntry { int32_t l, e; const uint8_t* blob; int job; const uint8_t* pdev; };
+    struct StreamEntry { int32_t l, e; const uint8_t* blob; int job; const uint8_t* pdev; int pdev_dev; };   // pdev_dev: the card pdev lives on
     std::vector<StreamEntry> seq;
     std::vector<size_t> seq_start;
     size_t consumed = 0;

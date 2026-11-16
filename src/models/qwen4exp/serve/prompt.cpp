@@ -484,7 +484,14 @@ int QfnRuntime::init_prompt() {
                                  "context, or read prompts in smaller chunks (--prefill 512)");
         return 1;
     }
-    if (peer.valid() && o.peer_exclusive) sp.set_ring_peer(&peer);
+    if (peer.valid() && o.peer_exclusive) {
+        sp.set_ring_peer(&peer);
+        // the further exclusive tiers: their experts also have no host copy, copied from their memory
+        std::vector<basalt::core::PeerExperts*> extra;
+        for (const auto& xp : xpeers)
+            if (xp && xp->valid() && xp->exclusive()) extra.push_back(xp.get());
+        if (!extra.empty()) sp.set_ring_extra(std::move(extra));
+    }
     if (peer.valid() && !o.no_peer_prefill) {
         if (!sp.set_peer(&peer, peer_streamed_share, err)) {
             basalt::log::warn("basalt serve", "%s - the prompt path stays on the primary GPU", err.c_str());

@@ -58,6 +58,10 @@ void Prefill::Run::Chunk::Experts::Group::cpu_select() {
             if (c == 0 || (m.cache && m.cache->slot_of(l, e) >= 0) || (!on_peer.empty() && on_peer[(size_t) e]) ||
                 (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(l, e)))
                 continue;
+            bool ring_has = false;   // the further exclusive tiers hold it: no host copy to pin
+            for (core::PeerExperts* rp : m.ring_extra)
+                if (rp->exclusive() && rp->has(l, e)) { ring_has = true; break; }
+            if (ring_has) continue;
             ++n_stream;
             int fd = -1;
             uint64_t fo = 0;

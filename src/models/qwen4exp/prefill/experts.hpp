@@ -120,7 +120,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     void prepare_products();
     bool peer_experts();
     bool start_staging();
-    const uint8_t* other_card(int32_t e);
+    const uint8_t* other_card(int32_t e, int* dev = nullptr);
     bool stage_one(size_t j);
     void fp4_flush();
     void flush();

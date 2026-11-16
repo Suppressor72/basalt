@@ -28,11 +28,19 @@ bool Prefill::Run::Chunk::start_stream() {
                 int job = -1;
                 const uint8_t* b = nullptr;
                 if (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(l, e)) {   // no host copy: from the peer
-                    seq.push_back({(int32_t) l, e, nullptr, -1, m.ring_peer->slot_ptr(l, e)});
+                    seq.push_back({(int32_t) l, e, nullptr, -1, m.ring_peer->slot_ptr(l, e), m.ring_peer->device()});
                     continue;
                 }
+                bool xring = false;   // a further exclusive tier holds it (also no host copy): from that tier
+                for (core::PeerExperts* rp : m.ring_extra)
+                    if (rp->exclusive() && rp->has(l, e)) {
+                        seq.push_back({(int32_t) l, e, nullptr, -1, rp->slot_ptr(l, e), rp->device()});
+                        xring = true;
+                        break;
+                    }
+                if (xring) continue;
                 if (const uint8_t* rp = remote_blob(l, e)) {   // no pinned host copy: from the other card's cache
-                    seq.push_back({(int32_t) l, e, nullptr, -1, rp});
+                    seq.push_back({(int32_t) l, e, nullptr, -1, rp, m.remote_dev});
                     continue;
                 }
                 {
@@ -43,7 +51,7 @@ bool Prefill::Run::Chunk::start_stream() {
                         js.push_back(make_job(*m.src, l, e, b, (size_t) lay0.blob_bytes(l)));
                     }
                 }
-                seq.push_back({(int32_t) l, e, b, job, nullptr});
+                seq.push_back({(int32_t) l, e, b, job, nullptr, -1});
             }
         }
         for (int64_t l = LE; l <= g.n_layers; ++l) {
@@ -74,8 +82,12 @@ bool Prefill::Run::Chunk::start_stream() {
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l);
                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
                 if (en.pdev != nullptr) {
-                    if (peer_async) m.peer_stage.copy(m.stage_dev[sl], en.pdev, bytes, m.copy);
-                    else cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, en.pdev, remote_device, bytes, m.copy);
+                    // the blob's own card: its stage's stream is bound to it (a PeerStage is one device)
+                    PeerStage& st = en.pdev_dev == remote_device ? m.peer_stage : run.stage_for(en.pdev_dev);
+                    if (peer_async && st.setup(en.pdev_dev, (size_t) MAXBLOB()))
+                        st.copy(m.stage_dev[sl], en.pdev, bytes, m.copy);
+                    else
+                        cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, en.pdev, en.pdev_dev, bytes, m.copy);
                     ++iss_dma;
                 } else if (en.job < 0) {
                     cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);

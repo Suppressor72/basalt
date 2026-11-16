@@ -20,14 +20,25 @@ const uint8_t* Prefill::Run::remote_blob(int64_t l, int32_t e) {
     return s >= 0 ? m.remote_cache->device_slot(s) : nullptr;
 }
 
-const uint8_t* Prefill::Run::Chunk::Experts::Group::other_card(int32_t e) {
+const uint8_t* Prefill::Run::Chunk::Experts::Group::other_card(int32_t e, int* dev) {
     // --peer-exclusive: an expert only the peer holds has no host copy.  It is copied from the peer's
     // memory into a staging slot; so is one set_ring_remote's card holds without a pinned host copy.
-    // The blob on the other card, or null.
+    // The blob on the other card (its device out through `dev`), or null.
     if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) return nullptr;
-    if (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(l, e))
+    if (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(l, e)) {
+        if (dev != nullptr) *dev = m.ring_peer->device();
         return m.ring_peer->slot_ptr(l, e);
-    return remote_blob(l, e);
+    }
+    for (core::PeerExperts* rp : m.ring_extra)   // the further exclusive tiers, same rule
+        if (rp->exclusive() && rp->has(l, e)) {
+            if (dev != nullptr) *dev = rp->device();
+            return rp->slot_ptr(l, e);
+        }
+    if (const uint8_t* rb = remote_blob(l, e)) {
+        if (dev != nullptr) *dev = m.remote_dev;
+        return rb;
+    }
+    return nullptr;
 }
 
 // Stage ahead: the copy stream moves blobs host -> device while the compute stream works.
@@ -64,14 +75,19 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     const int sl = stage_next;
     stage_next = (stage_next + 1) % STAGE;
     const auto th = Clock::now();
-    const uint8_t* via = other_card(e);
+    int via_dev = -1;   // the card other_card's pointer lives on
+    const uint8_t* via = other_card(e, &via_dev);
     const bool pinned = via == nullptr && m.src->pinned(l, e);
     const uint8_t* b = pinned ? m.src->blob(l, e) : nullptr;
     if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
     if (via != nullptr) {
         if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-        if (peer_async) m.peer_stage.copy(m.stage_dev[sl], via, (size_t) lay.blob_bytes(l), m.copy);
-        else cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, via, remote_device,
+        // the blob's own card: its stage's stream is bound to it (a PeerStage is one device)
+        PeerStage& st = via_dev == remote_device ? m.peer_stage : chunk.run.stage_for(via_dev);
+        if (peer_async && st.setup(via_dev, (size_t) MAXBLOB()))
+            st.copy(m.stage_dev[sl], via, (size_t) lay.blob_bytes(l), m.copy);
+        else
+            cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, via, via_dev,
                                  (size_t) lay.blob_bytes(l), m.copy);
         ++owner.stats_.experts_dma;
     } else if (pinned) {
@@ -109,7 +125,8 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
             if (stage_of[j] < 0) {
                 ++owner.stats_.experts_resident;
                 const int32_t rs = m.host_res ? m.host_res[(size_t) l * m.g->n_expert + e] : -1;
-                const uint8_t* bd = rs >= 0 && m.cache ? m.cache->device_slot(rs) : m.ring_peer->slot_ptr(l, e);
+                const uint8_t* bd = rs >= 0 && m.cache ? m.cache->device_slot(rs) : other_card(e);
+                if (bd == nullptr) bd = m.ring_peer ? m.ring_peer->slot_ptr(l, e) : nullptr;
                 if (!compute(j, bd, -1)) return false;
             } else {
                 cudaStreamWaitEvent(m.cs, m.copied[stage_of[j]], 0);
