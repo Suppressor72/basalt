@@ -221,3 +221,28 @@ serialization) is slower than even runX's mmap path once the OS page cache warme
 file reads at 5,656 t/s pp65536!). Options if deep-prompt prefill matters: hybrid ranked
 complement (4-6 GiB hottest streamed experts), or shrink tier-2's streamed share (place fewer
 distinct experts on the 4090 under cold-tail). LAN use (short prompts) unaffected.
+
+## Transport experiment + Codex conclusion agreement (final)
+
+Arms (identical flags/placement/power): runY PeerStage-both 4,194 t/s pp65536; runZ raw-P2P-tier1
+3,777; runZA cached-query 3,277 (single-pass noise band ~±500). Direct P2P for tier 1 is a
+MEASURED LOSS; reverted (6ad3a0ab), PeerStage stays for all tiers.
+
+Codex final agreement (both passes):
+- Revert: YES. Causal explanation (hop vs serialization vs schedule) stays provisional - the arms
+  changed transport + buffering + schedule together, exactly the confound the review predicted.
+- Tier-2 RAM duplicate: DEFERRED. It is not just low-value (762 experts ≈ 0.7 s/chunk) - it would
+  not even be READ without new source-selection code: every prefill consumer (stream.cpp:30/35,
+  expert_stream.cpp:28 other_card, cpu_experts.cpp:58, ahead.cpp:38) selects the exclusive tier
+  BEFORE any pinned-RAM check, and blob()'s mmap fallback lurks behind a naive duplicate.
+- My hop-bandwidth attribution ((b), 7.25 vs 14.5 GB/s) is NOT accepted as established: 4-6 GiB of
+  ranked duplicate covers only 13-20% of tier-1's per-pass volume, and decode-heat ranking is not
+  necessarily prefill-byte ranking. "Attribution final" and "tier-1 is fine" downgraded accordingly.
+- Dominant cause: UNRESOLVED. Required before any further implementation: per-chunk instrumentation
+  (source tier bytes, D2H/H2D durations via same-device timing - iss_ms measures host issuing,
+  not GPU transfer; exposed destination waits, ring backpressure, chunk boundaries/borrowed slots),
+  then alternating arms at pinned placement/fixtures.
+- Decision posture: zero-RAM mode stands as built (decode clean, 23 GiB freed, Q4_K_XL enabled);
+  prefill cost is real (~-50%) and its remedy is not yet identified. Smallest-measured-remedy rule
+  applies: streams-with-joins for exposed blocking, targeted pinned complement only for a measured
+  source-bandwidth limit, loan/chunk changes for repeated-pass costs.
