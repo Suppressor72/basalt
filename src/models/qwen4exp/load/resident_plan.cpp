@@ -201,8 +201,17 @@ int resident_plan(Context& context) {
                 return false;
             }
             held += tier(i).resident();
-            basalt::log::info("basalt generate", "peer GPU %d: %lld experts, %.2f GiB (tier %zu of %zu)", o.peer_devices[i],
-                              (long long) tier(i).resident(), tier(i).gib(), i + 1, np);
+            // picks-only bytes vs the whole arena: with spare slots open the arena is far larger than
+            // the experts themselves, so the line says both or the GiB reads as if it were all experts
+            const double picks_gib = (double) tier(i).cache().bytes_of(tier(i).resident()) / 1073741824.0;
+            const double arena_gib = tier(i).gib();
+            if (arena_gib - picks_gib > 0.005)
+                basalt::log::info("basalt generate", "peer GPU %d: %lld experts (%.2f GiB of weights), %.2f GiB of open "
+                                                     "landing slots besides (tier %zu of %zu)",
+                                  o.peer_devices[i], (long long) tier(i).resident(), picks_gib, arena_gib - picks_gib, i + 1, np);
+            else
+                basalt::log::info("basalt generate", "peer GPU %d: %lld experts, %.2f GiB (tier %zu of %zu)",
+                                  o.peer_devices[i], (long long) tier(i).resident(), picks_gib, i + 1, np);
         }
         basalt::log::info("basalt generate", "%zu peer tiers filled in %.1f s; with the primary's %lld that is %lld of %lld "
                              "on the GPUs", np, std::chrono::duration<double>(Clock::now() - tp0).count(),
