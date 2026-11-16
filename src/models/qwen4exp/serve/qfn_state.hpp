@@ -256,6 +256,13 @@ private:
     bool peer_landing{};
     std::vector<uint8_t> xlanding{};
     std::vector<std::pair<int32_t, int32_t>> pending_spare{};   // the RAM places the incoming experts free once resident
+    // exclusive zero-RAM sourcing: which tier (if any) holds (layer, expert) — peer is index 0, xpeers follow;
+    // -1 when no tier holds it. Decode never needs this (dispatch reads tiers directly); it is for the
+    // refill/swap sites that used the host copy.
+    int tier_of(int64_t layer, int64_t expert) const;
+    // D2D: copy (layer, expert) from its owning tier's slot straight into a main-card slot, bypassing
+    // host memory entirely. Returns false when no tier holds it (caller falls back to the host blob).
+    bool fill_from_tier(int32_t slot, int64_t layer, int64_t expert, cudaStream_t stream);
     // the VRAM tier follows the conversation
     // the peer's experts are candidates too, so the ones a workload routes most move to
     // CUDA0 (from their RAM copy, as any other swap) and its coldest go to the CPU

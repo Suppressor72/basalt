@@ -80,6 +80,30 @@ void QfnRuntime::res_upload() {
 
 // the peer tiers take the next most-routed CPU misses: each passes over what the primary (r0) or another tier
 // holds or takes in this round; with one tier r0 is its whole view
+// exclusive zero-RAM sourcing: the first tier holding (layer, expert), or -1. The peer is 0, the
+// further tiers follow in xpeers order. Decode never calls this (dispatch reads tiers directly).
+int QfnRuntime::tier_of(int64_t layer, int64_t expert) const {
+    if (peer.valid() && peer.has(layer, expert)) return 0;
+    for (size_t i = 0; i < xpeers.size(); ++i)
+        if (xpeers[i]->valid() && xpeers[i]->has(layer, expert)) return (int) (i + 1);
+    return -1;
+}
+
+// D2D refill: the owning tier copies (layer, expert) straight into the main-card slot. No host
+// transit. False when no tier holds it — the caller falls back to the host blob as before.
+bool QfnRuntime::fill_from_tier(int32_t slot, int64_t layer, int64_t expert, cudaStream_t stream) {
+    const int t = tier_of(layer, expert);
+    if (t < 0) return false;
+    basalt::core::PeerExperts& pe = t == 0 ? peer : *xpeers[(size_t) (t - 1)];
+    std::string perr;
+    if (!pe.copy_to(layer, expert, xcache.device_slot(slot), stream, perr)) {
+        basalt::log::warn("basalt serve", "tier refill of layer %lld expert %lld failed: %s",
+                          (long long) layer, (long long) expert, perr.c_str());
+        return false;
+    }
+    return true;
+}
+
 bool QfnRuntime::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {
     const int swaps_each = o.peer_adapt_swaps >= 0 ? o.peer_adapt_swaps : o.adapt_swaps;
     if (xpeers.empty()) return peer.adapt(drive.d.usage.data(), r0.data(), swaps_each, perr);
@@ -278,17 +302,24 @@ bool QfnRuntime::adapt() {
     for (const Swap& s : swaps) {
         const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
         const int32_t slot = host_res[out];
-        const uint8_t* b = srcp->blob(s.layer, s.in);
         const int stn = multi_gpu ? stage_of(s.layer) : 0;   // the swap stays in the layer's own cache
         GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
         const basalt::core::OnDevice on(gs ? gs->dev : -1);
-        if (slot < 0 || b == nullptr ||
-            cudaMemcpyAsync(gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), b,
-                            (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(s.layer),
-                            cudaMemcpyHostToDevice, gs ? gs->adapt_stream : adapt_stream) != cudaSuccess) {
-            basalt::log::error("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",
-                         (int) s.layer, (int) slot, cudaGetErrorString(cudaGetLastError()));
-            return false;
+        // the owning tier is the source when it holds the expert (D2D, no host transit); the host
+        // copy remains the fallback. A stage cache (layer split) keeps its old path for now: the
+        // tier set covers the whole layer range only without a split.
+        bool copied = false;
+        if (gs == nullptr) copied = fill_from_tier(slot, s.layer, s.in, adapt_stream);
+        if (!copied) {
+            const uint8_t* b = srcp->blob(s.layer, s.in);
+            if (slot < 0 || b == nullptr ||
+                cudaMemcpyAsync(gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), b,
+                                (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(s.layer),
+                                cudaMemcpyHostToDevice, gs ? gs->adapt_stream : adapt_stream) != cudaSuccess) {
+                basalt::log::error("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",
+                             (int) s.layer, (int) slot, cudaGetErrorString(cudaGetLastError()));
+                return false;
+            }
         }
         if (gs) gs->adapt_live = true;
         else main_live = true;
@@ -390,8 +421,11 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
             }
         }
         if (p2p) tier_of(owner).hold(s.layer, s.in);
+        // promo: the incoming expert lives on a tier (the primary peer or, since the exclusive
+        // multi-tier work, any tier) — its tier slot is reassigned to the victim's at advance
+        const int src_tier = p2p ? (int) owner : (peer.valid() && peer.has(s.layer, s.in) ? 0 : -1);
         xq.push_back({s.layer, s.in, s.out, s.lout, slot, off, xchg,
-                      peer.valid() && peer.has(s.layer, s.in), p2p, owner});
+                      src_tier >= 0, p2p, owner});
         return true;
     };
     const size_t n_base = std::min(swaps.size(), base);

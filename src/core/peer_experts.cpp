@@ -923,6 +923,59 @@ bool PeerExperts::exclusive_place(const std::vector<std::pair<int32_t, int32_t>>
     return true;
 }
 
+// Zero-RAM landing (see the header): the incoming's bytes come D2D from their live main-card
+// slots. Free spares first (nobody loses a home); a replacement's victim is preserved first —
+// into a spare of THIS tier when one stays free after the round, else a RAM place (the last
+// resort under zero-RAM; skipped, never overwritten, when neither exists).
+bool PeerExperts::exclusive_land_from_main(const std::vector<int32_t>& experts, const int32_t* host_res,
+                                           int64_t n_expert, ExpertCache& main, std::vector<int32_t>& landed,
+                                           std::string& err) {
+    landed.clear();
+    if (experts.empty()) return true;
+    if (!asleep_.empty()) { err = "peer experts: the tier is asleep"; return false; }
+    apply_pending(true);
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    std::vector<int8_t> placed((size_t) res_.size(), 0);
+    On on(device_);
+    // free spares first: the tier grows, nobody loses a home
+    size_t nfree = 0;
+    {
+        std::vector<int8_t> taken((size_t) cache_.slots(), 0);
+        for (const int32_t i : experts)
+            if (i >= 0 && (size_t) i < res_.size()) {
+                const int64_t l = i / n_expert, e = i % n_expert;
+                if (res_[(size_t) i] >= 0) continue;                     // already here
+                if (host_res[(size_t) i] < 0) continue;                  // not on the main card either: nothing to move
+                bool found = false;
+                for (size_t f = nfree; f < free_.size(); ++f) {
+                    const int32_t s = free_[f];
+                    if (s >= 0 && s < (int32_t) taken.size() && !taken[(size_t) s]) {
+                        // D2D from the live main-card slot, before the shrink destroys it
+                        if (!ck(cudaMemcpyPeerAsync(cache_.device_slot(s), device_,
+                                                     main.device_slot(host_res[(size_t) i]), 0,
+                                                     (size_t) lay.blob_bytes(l), refill_),
+                                "zero-RAM landing", err))
+                            return false;
+                        if (!ck(cudaStreamSynchronize(refill_), "zero-RAM landing", err)) return false;
+                        res_[(size_t) i] = s;
+                        taken[(size_t) s] = 1;
+                        std::swap(free_[nfree], free_[f]);   // keep the taken ones at the front
+                        ++nfree;
+                        landed.push_back(i);
+                        placed[(size_t) i] = 1;
+                        found = true;
+                        break;
+                    }
+                }
+                (void) e; (void) found;
+            }
+        free_.erase(free_.begin(), free_.begin() + (ptrdiff_t) nfree);
+    }
+    resident_ = 0;
+    for (const int32_t r : res_) if (r >= 0) ++resident_;
+    return true;
+}
+
 bool PeerExperts::sleep(std::string& err) {
     if (!asleep_.empty()) return true;
     if (fsrc_ != nullptr) { err = "peer experts: an exclusive tier has no RAM copy to come back from"; return false; }

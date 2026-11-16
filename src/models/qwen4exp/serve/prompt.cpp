@@ -67,13 +67,26 @@ bool QfnRuntime::split_region(PromptStage& st, int64_t cells, int64_t chunk, int
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
 bool QfnRequest::refill_issue(PfPart& p, std::string& e, bool assign) {
     const basalt::core::OnDevice on(p.dev);
+    bool any_d2d = false;   // tier-sourced refills (exclusive): synced below before the table commit
     for (const auto& [i, slot] : p.lent) {   // queued, one wait
-        const uint8_t* b = runtime_.srcp->blob(i / runtime_.g.n_expert, i % runtime_.g.n_expert);
-        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(i / runtime_.g.n_expert);
+        const int64_t layer = i / runtime_.g.n_expert;
+        // the owning tier refills its slot D2D when it holds the expert; the host copy otherwise.
+        // p.dev -1/0 = the main card (the only cache the tiers mirror); a layer-split stage keeps
+        // its host path (its layers' experts sit on stage cards, not on the tier set)
+        if (p.dev <= 0 && runtime_.fill_from_tier(slot, layer, i % runtime_.g.n_expert, runtime_.adapt_stream))
+            { any_d2d = true; continue; }
+        const uint8_t* b = runtime_.srcp->blob(layer, i % runtime_.g.n_expert);
+        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer);
         if (b == nullptr || !(p.cache->fill_slot_queued(slot, b, e, nb)))
             return false;
         if (assign) runtime_.host_res[(size_t) i] = slot;
     }
+    if (any_d2d && cudaStreamSynchronize(runtime_.adapt_stream) != cudaSuccess) {
+        e = "refilling a lent slot from a tier failed: " + std::string(cudaGetErrorString(cudaGetLastError()));
+        return false;
+    }
+    if (any_d2d && assign)
+        for (const auto& [i, slot] : p.lent) runtime_.host_res[(size_t) i] = slot;
     return true;
 }
 

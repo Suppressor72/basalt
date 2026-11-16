@@ -1,0 +1,103 @@
+# Goal: zero RAM-resident experts under 3-GPU exclusive mode
+
+## Context
+
+Basalt engine serving Qwen3.8-Flash-Next UD-IQ4_XS on 3 GPUs (2x5090 + 4090, --gpu 1,2,0),
+branch fix/two-stage-reservation-and-placement. Exclusive mode (--peer-exclusive
+--resident-experts) is implemented and validated: all 24,576 experts (48 layers x 512)
+are VRAM-resident across the three cards:
+
+  - main 5090 cache: 10,016 slots (~22.9 GiB)
+  - tier 1 (5090): 13,003 experts, ~29.8 GiB arena
+  - tier 2 (4090): 1,557 experts (~3.5 GiB weights) + 6,424 open spare landing slots (17.2 GiB)
+
+Despite every expert being in VRAM, FileExpertSource builds a 23.99 GiB page-locked "cache
+complement" in RAM: full copies of all 14,560 experts NOT in the main cache (i.e. exactly the
+tier-held ones). Plus 480 swap transit places (1.10 GiB). With kv-max-mib 8192 admission
+control, KV-driven displacement is bounded (~2,900 experts max) and the 4090's 6,424 spare
+slots absorb all of it, so the RAM complement is pure duplication in this configuration.
+
+## Observed RAM-copy consumers (traced in source)
+
+1. tiers.cpp:282 (QfnRuntime::adapt): swap-in copies source srcp->blob() (host) even when
+   the expert is tier-held (the promoted case).
+2. kv.cpp:166 (elastic KV refill): evicted slots refilled from srcp->blob() (host).
+3. prompt.cpp refill_issue: lent slots refilled from srcp->blob() (host).
+4. peer_experts.cpp:604 (PeerExperts::adapt, tier-internal): candidates gated on
+   fsrc_->has_resident(); victims parked in RAM spare places via fsrc_->spare_take().
+
+Decode never reads RAM (kind-1 RAM-stream only fires for experts nowhere in VRAM;
+ram_served=0 in all measurements). Exclusive prefill already stages D2D from tiers
+(PeerStage per device, run.hpp stage_for()).
+
+## Plan
+
+Piece 1 - D2D sourcing for refill sites:
+  Add fill-from-peer paths (cudaMemcpyPeerAsync from the owning tier's slot_ptr, mirroring
+  PeerExperts::fill_slot) and route:
+  - tiers.cpp adapt swap-in: if any tier holds (layer,in), D2D from it; else host blob.
+  - kv.cpp elastic refill: same.
+  - prompt.cpp refill_issue (lent-slot refills): same.
+  Requires a residency lookup across peer + xpeers (an any_tier_has(l,e) helper).
+
+Piece 2 - tier-internal adapt without the complement:
+  peer_experts.cpp: replace the fsrc_->has_resident(s.layer, s.in) gate with an
+  alternative source-of-truth for "bytes available somewhere": tier self-residency for
+  swap-ins is not the issue (the IN expert comes from the file source or another tier);
+  the real dependency is victim parking (spare_take into RAM places). Under zero-RAM,
+  adapt-driven victims should cascade into a lower tier's spare slots (the landing
+  machinery in kv.cpp already does this pattern for KV-driven evictions) or be dropped
+  from the tier (they remain on the main cache or file source).
+
+Piece 3 - zero-complement mode:
+  A mode where FileExpertSource allocates ONLY the 480 places (or fewer), no expert
+  complement. Audit every complement_ready() branch in expert_source.cpp for behavior
+  under an empty complement: blob() falls to mapped_blob (mmap -> OS cache -> SSD),
+  which must now never be hit on the serving paths (pieces 1+2 guarantee it) but stays
+  correct as a fallback.
+
+## Validation gates
+
+  - A: with complement still ON: ram_reads counter flat across bench + eviction probes
+    (proves D2D paths took over); regression bench within noise of runV/runI baselines.
+  - B: complement OFF: same benches; TTFT/decode within noise; zero SSD reads beyond
+    one-time pack-header/PLE; engine stable under the 4x258K eviction probe.
+  - Codex adversarial review before committing piece 3.
+
+## Risks / open questions for review
+
+  - complement_ready() branches: silent-wrong-answer risk if a path believes a RAM copy
+    exists and reads garbage instead of falling back. List every such branch.
+  - spare_take/has_resident used as a locking/parking protocol (kHasPlace sentinel in
+    peer_experts.cpp adapt) - does removing RAM places race the evicting_/pending_ flow?
+  - 4090 link is Gen3 x4 (~2.8 GB/s): tier-2-owned swap-ins become slower; acceptable
+    for background adapt, but kv.cpp refill sits on the request path (elastic KV growth
+    during admission). Should kv.cpp refill prefer tier-1 owner or accept the link?
+  - Anything else that assumes complement_ready() implies "all non-main-cache experts
+    are in RAM" (e.g. verify.cpp "first copied to a RAM home", cpu_warm.cpp)?
+
+## Codex review outcome (2026-11-16) — 14 findings, 6 BLOCKERs; plan revised
+
+Accepted and implemented in this revision:
+- B1: complement also backs the prompt lend region + swap transit, not just tier copies. (Not
+  "tier duplicates only" — my original claim was wrong.)
+- B2: peer_take was gated OFF under exclusive (kv.cpp:187) — KV-displaced experts had NO tier
+  landing in exclusive mode; RAM was their only home. Implemented: pre-shrink D2D landing pass
+  (PeerExperts::exclusive_land_from_main) that copies displaced experts from their LIVE main-card
+  slots into tier spares BEFORE xcache.shrink destroys them, fastest tier first.
+- B3: refill_issue change alone is insufficient (loan preservation) — noted; loan slots' experts
+  keep host copies via the lend region for now; full zero-RAM loans deferred to piece 3.
+- B4: XSwap.promo only checked the primary peer — xpeers promotions skipped reassignment
+  (victim stays RAM-parked, duplication). Fixed: promo = any-tier lookup.
+- B5/B6: tier-internal adapt candidate gating + kHasPlace contract — deferred to piece 3 with the
+  readiness-semantics split (needs the movement protocol first).
+- M9: PeerStage is host-staged D2H->H2D, not raw P2P — correct; D2D here means cudaMemcpyPeerAsync
+  via PeerExperts::copy_to, distinct from prefill staging. Noted for terminology.
+- M13: kv refill on tier-2 owner crosses Gen3 x4 (~0.87 ms/expert) — accepted for now (background
+  adapt path); the request-path regrow prefers high-usage picks which are usually tier-0 residents.
+- M14: flat ram_reads is not sufficient proof — validation gate extended: output parity + engine
+  stability + eviction probes + bounded RAM/spare occupancy, not just counters.
+
+Piece status: piece 1 (D2D sourcing, 3 sites + promo fix + pre-shrink landing) DONE, validating.
+Piece 2 (tier adapt without complement) pending. Piece 3 (zero-complement mode) pending, gated on
+a second Codex pass per the review's recommendation.

@@ -162,11 +162,15 @@ bool QfnRuntime::cache_regrow(std::string& e) {
             }
         }
         if (pick < 0) continue;
-        const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
-        if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr,
-                (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer))) {
-            e = "elastic KV: refilling the cache failed: " + ferr;
-            return false;
+        // the owning tier fills the slot directly (D2D, no host transit) when it holds the expert;
+        // the host copy is the fallback for an expert no GPU holds
+        if (!fill_from_tier(slot, layer, pick % g.n_expert, adapt_stream)) {
+            const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
+            if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr,
+                    (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer))) {
+                e = "elastic KV: refilling the cache failed: " + ferr;
+                return false;
+            }
         }
         host_res[(size_t) pick] = slot;
     }
@@ -452,6 +456,40 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (add - room)) / gran * gran);
         if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
+        // exclusive zero-RAM: land the displaced on the tiers BEFORE the shrink destroys their
+        // only copies — D2D from the still-live main-card slots, spares first (fastest tier first)
+        if (peer.valid() && peer.exclusive()) {
+            const int64_t first_live = xcache.slots_after_shrink(keep);
+            std::vector<int32_t> displaced;
+            for (size_t i = 0; i < host_res.size(); ++i)
+                if (host_res[i] >= first_live) displaced.push_back((int32_t) i);
+            const size_t nt = 1 + xpeers.size();
+            auto tier = [&](size_t i) -> basalt::core::PeerExperts& { return i == 0 ? peer : *xpeers[i - 1]; };
+            std::vector<size_t> order(nt);
+            for (size_t t = 0; t < nt; ++t) order[t] = t;
+            if (nt > 1)
+                std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                    const size_t na = a < o.peer_gbps.size() ? a : 0, nb = b < o.peer_gbps.size() ? b : 0;
+                    return o.peer_gbps[na] > o.peer_gbps[nb];
+                });
+            int64_t landed_all = 0;
+            for (size_t oi = 0; oi < nt; ++oi) {
+                basalt::core::PeerExperts& pe = tier(order[oi]);
+                if (!pe.valid() || pe.asleep()) continue;
+                std::vector<int32_t> landed;
+                if (!pe.exclusive_land_from_main(displaced, host_res.data(), g.n_expert, xcache, landed, e))
+                    { e = "elastic KV: " + e; return false; }
+                if (!landed.empty()) {
+                    landed_all += (int64_t) landed.size();
+                    // published resident on the tier: the main card no longer needs it, and decode
+                    // can dispatch there the moment the residency tables upload
+                    for (const int32_t i : landed) displaced.erase(std::remove(displaced.begin(), displaced.end(), i), displaced.end());
+                    basalt::log::info("basalt serve", "elastic KV: tier landed %zu displaced experts D2D from the main card "
+                                     "(%zu left after this tier)", landed.size(), displaced.size());
+                }
+            }
+            (void) landed_all;
+        }
         if (!xcache.shrink(keep, e)) return false;
         const int64_t live = xcache.slots();
         std::vector<int32_t> off;
