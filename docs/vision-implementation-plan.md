@@ -8,7 +8,7 @@ result, deviation, and finding gets logged here in the section for its step.
 
 v2 (2026-11-17): revised per the adversarial plan review (12 findings, 7 blockers — verdict
 "revise before implementation"). All 12 accepted; the v1 text they replaced is summarized in
-the Review Log at the bottom. Baseline HEAD for this work: 32c3a7c4.
+the Review Log at the bottom. Baseline HEAD for this work: 30697d97 (docs-only ahead of 32c3a7c4).
 
 Status legend: [ ] pending · [~] in progress · [x] done · [!] blocked/needs decision
 
@@ -17,7 +17,7 @@ Status legend: [ ] pending · [~] in progress · [x] done · [!] blocked/needs d
 ## Phase 0 — Baselines & measurements (before any code)
 
 - [ ] 0.1 Text-only regression baseline, ABBA (2 runs A/B/A or min 3 alternating passes) at
-      frozen build 32c3a7c4, pinned placement, stated power limit: conv/struct/prose +
+      frozen build 30697d97, pinned placement, stated power limit: conv/struct/prose +
       pp16384/pp65536. Record decode-window ms + passes/s alongside tok/s. Define the noise
       band from the repeats; later phases must fall inside it.
 - [ ] 0.2 As-is vision behavior capture — THROWAWAY boot (dedicated engine/wrapper, terminated
@@ -92,7 +92,7 @@ Status legend: [ ] pending · [~] in progress · [x] done · [!] blocked/needs d
 
 ## Phase 3 — Spare lifetime (v1 gate, not a follow-up) + video
 
-- [ ] 3.1 Ownership + reclamation policy BEFORE implementation (D3): retained tier copies mean
+- [ ] 3.1 Ownership + reclamation policy BEFORE implementation (D6): retained tier copies mean
       each distinct encode's experts stay tier-resident; identical repeats are free
       (tier_of >= 0 skips), but KV churn + adaptive placement expose NEW main-card experts over
       a day — spares can drain; the arena-vs-spare margin proves ONE cycle, not
