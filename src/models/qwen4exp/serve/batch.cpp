@@ -259,6 +259,8 @@ bool QfnRuntime::batch_step() {
     // grammar: a slot with a guard scans its kept picks; the first one the grammar refuses is drawn again
     // under the mask (the solo rule) and the segment ends at that row, which stays committed; with no token allowed
     // at all the request ends there as an error
+    int n_emit[MR];
+    for (int sg = 0; sg < S; ++sg) n_emit[sg] = n_keep[sg];
     for (int sg = 0; sg < S; ++sg) {
         BSlot& sl = bs[(size_t) rows[sg]];
         if (sl.guard == nullptr || !sl.guard->on()) continue;
@@ -280,9 +282,13 @@ bool QfnRuntime::batch_step() {
         n_keep[sg] = miss + 1;
         if (verdict == basalt::program::grammar::Redraw::dead) {
             fin_of[sg] = "error";
+            // the refused row stays committed (the KV holds it) but the client never sees it: the reply ends
+            // at the valid prefix and the error
+            n_emit[sg] = miss;
             continue;
         }
         outb[r0s[sg] + miss] = gtok;
+        n_emit[sg] = miss + 1;
         fin_of[sg] = fin_at(sl, rows[sg], gtok, miss);
     }
     // logprobs: a slot that asked gets a BP line per kept pick, read before the commit and the drafts touch the head
@@ -291,12 +297,12 @@ bool QfnRuntime::batch_step() {
         const int top = bs[(size_t) rows[sg]].lp_top;
         if (top < 0) continue;
         constexpr int LS = basalt::kernels::kLogprobStride;
-        lh_buf.resize((size_t) n_keep[sg] * LS);
-        if (!ver.row_logprobs(r0s[sg], n_keep[sg], outb + r0s[sg], top, lh_buf.data())) {
+        lh_buf.resize((size_t) n_emit[sg] * LS);
+        if (!ver.row_logprobs(r0s[sg], n_emit[sg], outb + r0s[sg], top, lh_buf.data())) {
             std::printf("ERR logprobs: the head logits read failed\n");
             return false;
         }
-        for (int e = 0; e < n_keep[sg]; ++e)
+        for (int e = 0; e < n_emit[sg]; ++e)
             lp_lines[sg] += "BP " + std::to_string(rows[sg]) +
                             basalt::program::serve::logprob_fields(lh_buf.data() + (size_t) e * LS, outb[r0s[sg] + e], top) + "\n";
     }
@@ -320,16 +326,16 @@ bool QfnRuntime::batch_step() {
     for (int sg = 0; sg < S; ++sg) {
         const int b = rows[sg];
         BSlot& sl = bs[(size_t) b];
-        const int k = n_keep[sg];
+        const int k = n_keep[sg], em = n_emit[sg];
         std::string bt = "BT " + std::to_string(b);   // one line per slot and window: every token it kept
-        for (int e = 0; e < k; ++e) {
+        for (int e = 0; e < em; ++e) {
             sl.ids.push_back(tok[r0s[sg] + e]);    // the window fed it: the slot's sessions hold it now
             bt += " " + std::to_string((int) outb[r0s[sg] + e]);
         }
         basalt::protocol::emit_text(lp_lines[sg] + bt + "\n");
-        sl.produced += k;
+        sl.produced += em;
         if (real) {   // the window's verdict on its drafts: the draft-length rule, the lookup history, the policy
-            const int a = k - 1, Tw = lens[sg];
+            const int a = em - 1, Tw = lens[sg];
             if (Tw > 1 && !sl.from_sfx) sl.cum.observe(sl.dprob, Tw - 1, a);
             if (Tw > 1) sl.acc = 0.8 * sl.acc + 0.2 * ((double) a / (double) (Tw - 1));
             sl.drafts_offered += Tw - 1;
