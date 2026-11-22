@@ -93,19 +93,27 @@ int QfnRuntime::tier_of(int64_t layer, int64_t expert) const {
     return -1;
 }
 
+// D2D refill, status-distinguished: 1 = enqueued from the owning tier, 0 = no tier holds it
+// (the host path is the correct source for this slot), -1 = a tier holds it but the copy
+// failed (err set). A -1 must not become a silent host fallback: the caller decides what a
+// broken tier copy means for it.
+int QfnRuntime::fill_from_tier_ex(int32_t slot, int64_t layer, int64_t expert, cudaStream_t stream, std::string& err) {
+    const int t = tier_of(layer, expert);
+    if (t < 0) return 0;
+    basalt::core::PeerExperts& pe = t == 0 ? peer : *xpeers[(size_t) (t - 1)];
+    if (!pe.copy_to(layer, expert, xcache.device_slot(slot), stream, err)) return -1;
+    return 1;
+}
+
 // D2D refill: the owning tier copies (layer, expert) straight into the main-card slot. No host
 // transit. False when no tier holds it — the caller falls back to the host blob as before.
 bool QfnRuntime::fill_from_tier(int32_t slot, int64_t layer, int64_t expert, cudaStream_t stream) {
-    const int t = tier_of(layer, expert);
-    if (t < 0) return false;
-    basalt::core::PeerExperts& pe = t == 0 ? peer : *xpeers[(size_t) (t - 1)];
     std::string perr;
-    if (!pe.copy_to(layer, expert, xcache.device_slot(slot), stream, perr)) {
+    const int r = fill_from_tier_ex(slot, layer, expert, stream, perr);
+    if (r < 0)
         basalt::log::warn("basalt serve", "tier refill of layer %lld expert %lld failed: %s",
                           (long long) layer, (long long) expert, perr.c_str());
-        return false;
-    }
-    return true;
+    return r > 0;
 }
 
 bool QfnRuntime::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {

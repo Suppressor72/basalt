@@ -151,7 +151,7 @@ int vision(Context& context) {
         basalt::vision::normalize_planar(basalt::vision::to_canvas(gray, sz), planar);
         basalt::vision::patchify(planar, sz, geo, patches);
         const bool warm = vis_enc.encode(patches, sz, out);
-        vis_enc.detach();
+        { std::string de; vis_enc.detach(de); }
         cudaFree(tmp);
         if (!warm) {
             basalt::log::error("basalt generate", "the image encoder warm-up failed: %s", vis_enc.last_error().c_str());

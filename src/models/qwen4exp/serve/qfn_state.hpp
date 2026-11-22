@@ -263,6 +263,10 @@ private:
     // D2D: copy (layer, expert) from its owning tier's slot straight into a main-card slot, bypassing
     // host memory entirely. Returns false when no tier holds it (caller falls back to the host blob).
     bool fill_from_tier(int32_t slot, int64_t layer, int64_t expert, cudaStream_t stream);
+    // The same copy, status-distinguished: 1 = enqueued from the owning tier, 0 = no tier holds it
+    // (the host path is the correct source), -1 = a tier holds it but the copy failed (err set) -
+    // never let a -1 become a silent host fallback.
+    int fill_from_tier_ex(int32_t slot, int64_t layer, int64_t expert, cudaStream_t stream, std::string& err);
     // the VRAM tier follows the conversation
     // the peer's experts are candidates too, so the ones a workload routes most move to
     // CUDA0 (from their RAM copy, as any other swap) and its coldest go to the CPU

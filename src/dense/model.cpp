@@ -356,7 +356,7 @@ bool Model::vision_attach(int tokens, std::string& err) {
 
 void Model::vision_detach() {
     if (!enc_arena) return;
-    if (encoder) encoder->detach();
+    if (encoder) { std::string de; encoder->detach(de); }
     cudaFree(enc_arena);
     enc_arena = nullptr;
     enc_bytes = 0;

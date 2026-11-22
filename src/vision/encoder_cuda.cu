@@ -269,11 +269,13 @@ struct CudaEncoder::Impl {
         return true;
     }
 
-    void detach() {
-        if (stream) cudaStreamSynchronize(stream);
+    bool detach(std::string& e) {
+        const bool ok = stream == nullptr || cudaStreamSynchronize(stream) == cudaSuccess;
+        if (!ok) e = "the encoder's stream did not finish: " + std::string(cudaGetErrorString(cudaGetLastError()));
         arena = nullptr;
         arena_size = 0;
         nmax = 0;
+        return ok;
     }
 
     bool init(const Mmproj& m, int max_tokens, std::string& e) {
@@ -346,7 +348,7 @@ struct CudaEncoder::Impl {
 
 CudaEncoder::CudaEncoder() : impl_(new Impl) {}
 CudaEncoder::~CudaEncoder() {
-    if (impl_->own) { impl_->detach(); cudaFree(impl_->own); }
+    if (impl_->own) { std::string e; (void) impl_->detach(e); cudaFree(impl_->own); }
 }
 
 bool CudaEncoder::init(const Mmproj& mp, int max_tokens, std::string& err) {
@@ -368,7 +370,7 @@ bool CudaEncoder::attach(void* arena, size_t bytes, int max_tokens, std::string&
     if (err.empty()) err = impl_->err;
     return false;
 }
-void CudaEncoder::detach() { impl_->detach(); }
+bool CudaEncoder::detach(std::string& err) { return impl_->detach(err); }
 size_t CudaEncoder::device_bytes() const { return impl_->arena_size; }
 std::string CudaEncoder::last_error() const { return impl_->err; }
 

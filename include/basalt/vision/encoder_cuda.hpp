@@ -26,14 +26,16 @@ public:
     /// The lent-memory form of `init`: `stage` copies the weights into one host image (page-locked when `pinned`, so
     /// the upload runs at link speed), `create` makes the stream and product handle on the current device, and
     /// `attach` places the weights and the work buffers for `max_tokens` merged tokens in the device region
-    /// [arena, arena + bytes) (at least `arena_bytes(max_tokens)`) and uploads the weights.  `detach` waits for the
+    /// [arena, arena + bytes) (at least `arena_bytes(max_tokens))` and uploads the weights.  `detach` waits for the
     /// stream and forgets the region; the encoder can attach to another region (or this one again) afterwards.
+    /// `detach` proves the wait: false when the encoder's stream did not finish, so the region it wrote must
+    /// not be refilled as if it were quiet.
     bool stage(const Mmproj& mp, bool pinned, std::string& err);
     bool create(std::string& err);
     size_t weights_bytes() const;
     size_t arena_bytes(int max_tokens) const;
     bool attach(void* arena, size_t bytes, int max_tokens, std::string& err);
-    void detach();
+    bool detach(std::string& err);
 
     /// As CpuEncoder::encode (a picture's 768-wide rows or a video group's 1536-wide ones); the taps copy to the host
     /// and are for parity runs only.
