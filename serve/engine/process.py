@@ -155,8 +155,10 @@ PENALTY_LAST_N_DEFAULT = 64  # the penalty window of a request that sets a penal
 
 def _number(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-# Engine lines for an unrecoverable verifier: the process may stay alive and print DONE, but must take no more requests.
-FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
+# Engine lines for an unrecoverable state: the process may stay alive and print DONE, but must take no more requests.
+# "ERR fatal: " is the engine's own declaration (an unprovable restore, a stuck copy stream); it exits itself (code 2)
+# as well - the terminate() here only hurries that along, so no in-flight request reads a half-trusted runtime.
+FATAL_PREFIXES = ("ERR fatal: ", "ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
 # Engine ERR texts that are the request's fault (a 400); any other ERR of a request is an engine failure (a 500).
 REQUEST_ERRS = ("prompt (", "bad request:", "sampling ", "logit_bias:", "grammar:", "ppl:",
@@ -413,7 +415,8 @@ class ProcessEngine:
                 continue
             if line.startswith(FATAL_PREFIXES):         # before batch routing
                 if self.proc is proc:
-                    self.silent_note = "unrecoverable verification failure: " + line[4:].strip()
+                    self.silent_note = ("" if line.startswith("ERR fatal: ") else
+                                        "unrecoverable verification failure: ") + line[4:].strip()
                     self.ended = True
                 try:
                     proc.terminate()
@@ -443,7 +446,7 @@ class ProcessEngine:
         try:
             with open(self.log_path, "rb") as f:
                 f.seek(0, 2)
-                f.seek(max(0, f.tell() - 4096))
+                f.seek(max(getattr(self, "log_start", 0) or 0, f.tell() - 4096))   # this generation's lines only
                 tail = f.read().decode("utf-8", "replace")
         except (OSError, TypeError):
             pass
@@ -658,15 +661,22 @@ class ProcessEngine:
                 try:
                     line = self.lines.get(timeout=max(0.1, deadline - time.time()))
                 except queue.Empty:
+                    # a wedged encoder (a copy stream that hangs rather than fails): the engine's protocol state is
+                    # uncertain and a late reply would desync the next command - retire it, the next request restarts
+                    self.ended = True
+                    self.silent_note = f"the {what} command timed out; the engine was retired"
                     raise EngineDied(f"the engine did not answer the {what} command") from None
                 if line is None:
-                    raise EngineDied("the engine ended")
+                    raise EngineDied(self.death_note() or "the engine ended")
                 line = line.strip()
                 if line.startswith("ENC ERR"):
                     raise ValueError(f"the {what} could not be read: " + (line[8:].strip() or "the engine refused it"))
                 if line.startswith("ENC OK "):
                     got.append(line[4:])
                 elif time.time() > deadline:
+                    # diagnostic lines kept coming but no reply: the same wedged-encoder state by another route
+                    self.ended = True
+                    self.silent_note = f"the {what} command timed out; the engine was retired"
                     raise EngineDied(f"the engine did not answer the {what} command")
             return got
         finally:
@@ -1195,7 +1205,7 @@ class ProcessEngine:
                 slot_lp: list = []                       # BP lines waiting for their BT line
                 while True:
                     if not stop_sent and not going_solo and stop_soon is not None and stop_soon.is_set():
-                        self._send(f"BSTOP {slot}")             # the windows under way still come, then BDONE
+                        self._send(f"BSTOP {slot}")         # the windows under way still come, then BDONE
                         stop_sent = True
                     try:
                         line = self.slot_q[slot].get(timeout=10.0)

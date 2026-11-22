@@ -65,7 +65,7 @@ uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull);
 std::string stage_text();
 void stall_report(std::FILE* f, uint64_t layers_during);
 
-enum class Flow { proceed, next, quit, error };
+enum class Flow { proceed, next, quit, error, fatal };
 
 // Below this much free VRAM a later allocation (a first-used window's buffers, the desktop, another program) can make
 // a driver that pages GPU memory do so, and a graph spinning on a host flag then never finishes.  A driver that
@@ -92,6 +92,11 @@ public:
     int shutdown();
     int init_protocol();
     int announce();
+    // set by a command that found the runtime untrusted (an unprovable restore, a stuck copy
+    // stream): dispatch ends without running another command or batch window, the process exits
+    // without the graceful conversation flush, and the server restarts a fresh engine. Atomic:
+    // the window machinery may set it from the post-launch copy thread
+    std::atomic<bool> fatal{false};
     // ---- start and end
     virtual int init_before_input() = 0;
     virtual int init_after_input() = 0;

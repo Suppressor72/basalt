@@ -88,6 +88,12 @@ int Runtime::execute() {
 int Runtime::run_requests() {
     for (;;) {
         const Flow flow = dispatch();
+        if (fatal.load(std::memory_order_acquire)) {   // FIRST: an error exit would take the graceful teardown,
+            // which can wait on the very stream that made the runtime untrusted
+            basalt::log::error("basalt serve", "ending on a fatal: the runtime's state cannot be trusted to serve on");
+            std::fflush(stdout);
+            std::_Exit(2);
+        }
         if (flow == Flow::error) {
             if (basalt::core::gpu_left_running().load()) {   // the teardown would wait for the stuck window forever
                 basalt::log::error("basalt serve", "the GPU did not finish a released window: ending without the CUDA teardown");
