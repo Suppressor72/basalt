@@ -230,6 +230,13 @@ void QfnRuntime::enc_command(const std::string& cmd) {
                     lend_out.push_back((int32_t) i);
             }
         const size_t wanted = lend_out.size();
+        std::vector<int32_t> region;   // every expert whose main slot the arena is about to destroy: its
+        // preservation is a tier copy (made just now, or held from an earlier landing) - never a reclaim source
+        for (int64_t l = p.lb; l < p.le; ++l)
+            for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                const size_t i = (size_t) (l * g.n_expert + ex);
+                if (host_res[i] >= first) region.push_back((int32_t) i);
+            }
         const size_t nt = 1 + xpeers.size();
         auto tier = [&](size_t j) -> basalt::core::PeerExperts& { return j == 0 ? peer : *xpeers[j - 1]; };
         std::vector<size_t> order(nt);
@@ -242,21 +249,31 @@ void QfnRuntime::enc_command(const std::string& cmd) {
         for (size_t oi = 0; oi < nt && !lend_out.empty(); ++oi) {
             basalt::core::PeerExperts& pe = tier(order[oi]);
             if (!pe.valid() || pe.asleep()) continue;
-            std::vector<int32_t> landed;
-            if (!pe.exclusive_land_from_main(lend_out, host_res.data(), g.n_expert, *p.cache, landed, e)) {
-                // nothing was cleared yet, so the cache is intact and the refusal is clean - but the copies
-                // already queued may still be in flight, and the encode that followed would race them
-                std::string de;
-                if (!pe.read_wait(de))
-                    { reply_fatal("preserving the experts the image displaces failed and the tier would not drain: " +
-                                  e + " / " + de); return; }
-                basalt::log::error("basalt serve", "image encoder: refused, preserving the experts the image "
-                                   "displaces failed: %s", e.c_str());
-                reply_err("preserving the experts the image displaces failed: " + e, true);
-                return;
+            for (int attempt = 0; attempt < 2 && !lend_out.empty(); ++attempt) {
+                if (attempt == 1) {
+                    uint64_t max_blob = 0;
+                    for (const int32_t x : lend_out)
+                        max_blob = std::max<uint64_t>(max_blob,
+                            basalt::kernels::cpu::expert_layout().blob_bytes(x / g.n_expert));
+                    if (pe.reclaim_duplicates(host_res.data(), (int64_t) lend_out.size(), &region, max_blob) == 0)
+                        break;   // D6: no fitting duplicates to forget - the next tier gets its chance
+                }
+                std::vector<int32_t> landed;
+                if (!pe.exclusive_land_from_main(lend_out, host_res.data(), g.n_expert, *p.cache, landed, e)) {
+                    // nothing was cleared yet, so the cache is intact and the refusal is clean - but the copies
+                    // already queued may still be in flight, and the encode that followed would race them
+                    std::string de;
+                    if (!pe.read_wait(de))
+                        { reply_fatal("preserving the experts the image displaces failed and the tier would not drain: " +
+                                      e + " / " + de); return; }
+                    basalt::log::error("basalt serve", "image encoder: refused, preserving the experts the image "
+                                       "displaces failed: %s", e.c_str());
+                    reply_err("preserving the experts the image displaces failed: " + e, true);
+                    return;
+                }
+                for (const int32_t x : landed)
+                    lend_out.erase(std::remove(lend_out.begin(), lend_out.end(), x), lend_out.end());
             }
-            for (const int32_t x : landed)
-                lend_out.erase(std::remove(lend_out.begin(), lend_out.end(), x), lend_out.end());
         }
         if (wanted > 0)
             basalt::log::info("basalt serve", "image preserve: %lld of %lld displaced experts landed on tiers in %.0f ms",

@@ -996,10 +996,45 @@ bool PeerExperts::exclusive_land_from_main(const std::vector<int32_t>& experts, 
     return true;
 }
 
+// D6 lazy reclamation: forget this tier's copies of experts the main card holds again. No bytes
+// move - the main copy is the authoritative one once its restore/refill proved complete (the
+// callers run at those same quiet points as the landings), and decode reads main residency
+// before tiers, so a forgotten duplicate still serves. Returns the slots freed, stopping at
+// `needed`; a tier copy whose expert is NOT on the main card is the only copy and is kept.
+// `protect` (the set the caller is landing right now) is never touched: mid-landing those
+// experts' main slots still read resident, and the copy this tier just made for them is about
+// to become their only one when the caller's shrink or arena takes the main slots.
 uint64_t PeerExperts::slot_capacity(int32_t slot) const {
     const uint64_t* off = cache_.slot_offsets();
     if (off == nullptr) return basalt::kernels::cpu::expert_layout().max_blob;   // one size fits all
     return (uint64_t) (off[(size_t) slot + 1] - off[(size_t) slot]);
+}
+
+int64_t PeerExperts::reclaim_duplicates(const int32_t* host_res, int64_t needed,
+                                        const std::vector<int32_t>* protect, uint64_t min_bytes) {
+    if (needed <= 0 || !asleep_.empty()) return 0;
+    std::vector<int32_t> guarded;
+    if (protect != nullptr && !protect->empty()) {
+        guarded = *protect;
+        std::sort(guarded.begin(), guarded.end());
+    }
+    const auto is_guarded = [&](int32_t i) {
+        return !guarded.empty() && std::binary_search(guarded.begin(), guarded.end(), i);
+    };
+    int64_t freed = 0;
+    for (size_t i = 0; i < res_.size() && freed < needed; ++i) {
+        const int32_t s = res_[i];
+        if (s < 0 || host_res[i] < 0 || is_guarded((int32_t) i)) continue;
+        if (min_bytes > 0 && slot_capacity(s) < min_bytes) continue;   // a small slot cannot take what is about to land
+        res_[i] = -1;
+        free_.push_back(s);
+        --resident_;
+        ++freed;
+    }
+    if (freed > 0)
+        basalt::log::info("basalt serve", "tier dev %d reclaimed %lld duplicate expert copies (its spares were out)",
+                     device_, (long long) freed);
+    return freed;
 }
 
 bool PeerExperts::sleep(std::string& err) {

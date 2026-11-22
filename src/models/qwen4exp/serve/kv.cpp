@@ -511,6 +511,10 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
             for (size_t oi = 0; oi < nt; ++oi) {
                 basalt::core::PeerExperts& pe = tier(order[oi]);
                 if (!pe.valid() || pe.asleep()) continue;
+                // no D6 reclamation here: this landing can run beside a decoding slot whose tier reads are
+                // still streaming, and a reclaimed slot is one an in-flight read may hold (mixed bytes land
+                // in a main-card slot and get published as an expert). Reclaim only at the encoder's
+                // device-synced quiet (vision.cpp); exhaustion here keeps the documented fallback.
                 std::vector<int32_t> landed;
                 if (!pe.exclusive_land_from_main(displaced, host_res.data(), g.n_expert, xcache, landed, e))
                     { e = "elastic KV: " + e; return false; }

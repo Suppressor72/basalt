@@ -82,6 +82,14 @@ public:
     bool exclusive_land_from_main(const std::vector<int32_t>& experts, const int32_t* host_res,
                                   int64_t n_expert, class ExpertCache& main, std::vector<int32_t>& landed,
                                   std::string& err);
+    /// D6: forget this tier's copies of experts `host_res` says the main card holds again (a
+    /// proven restore/refill made the main copy authoritative). Frees up to `needed` spare
+    /// slots with no copies, each able to hold `min_bytes` (every expert the caller may land
+    /// must fit what a reclaim frees); keeps tier entries whose expert is nowhere else, and
+    /// never touches `protect` - the set the caller is landing right now. Call at the same
+    /// quiet points the landings run.
+    int64_t reclaim_duplicates(const int32_t* host_res, int64_t needed,
+                               const std::vector<int32_t>* protect = nullptr, uint64_t min_bytes = 0);
     /// Queues, in this order, a copy of a slot's blob into `out` and of `in` into the slot (both pinned, portable host
     /// memory); `read_wait` waits for those queued.
     void exchange_slot(int32_t slot, uint8_t* out, const uint8_t* in, uint64_t bytes);

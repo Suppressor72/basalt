@@ -262,12 +262,17 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                 for (size_t oi = 0; oi < nt && !lend_out.empty(); ++oi) {
                     basalt::core::PeerExperts& pe = tier(order[oi]);
                     if (!pe.valid() || pe.asleep()) continue;
-                    std::vector<int32_t> landed;
-                    if (!pe.exclusive_land_from_main(lend_out, runtime_.host_res.data(), runtime_.g.n_expert,
-                                                     *p.cache, landed, e))
-                        { e = "prompt loan: " + e; return false; }
-                    for (const int32_t x : landed)
-                        lend_out.erase(std::remove(lend_out.begin(), lend_out.end(), x), lend_out.end());
+                    // no D6 reclamation here: this landing runs beside decoding slots whose tier reads may
+                    // still be streaming; reclaiming a slot an in-flight read holds corrupts a main-card
+                    // expert. Reclaim only at the encoder's device-synced quiet (vision.cpp).
+                    {
+                        std::vector<int32_t> landed;
+                        if (!pe.exclusive_land_from_main(lend_out, runtime_.host_res.data(), runtime_.g.n_expert,
+                                                         *p.cache, landed, e))
+                            { e = "prompt loan: " + e; return false; }
+                        for (const int32_t x : landed)
+                            lend_out.erase(std::remove(lend_out.begin(), lend_out.end(), x), lend_out.end());
+                    }
                 }
                 if (!lend_out.empty()) {
                     // preservation check: an expert with no tier landing and no RAM home falls to the
