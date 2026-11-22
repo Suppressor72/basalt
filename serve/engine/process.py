@@ -1203,15 +1203,22 @@ class ProcessEngine:
                 gen0 = len(out) if notok else len(out) - 1  # the admission's token, if any; the slot feeds it first
                 going_solo = False
                 slot_lp: list = []                       # BP lines waiting for their BT line
+                slot_queue = self.slot_q[slot]            # restart() replaces the queues: read THIS engine's only,
+                # so a reader paused at a yield sees its EOF (the pump's None on the old queue) instead of
+                # attaching to the replacement's slot and consuming another request's tokens
+                slot_proc = self.proc                     # and write to it only: a stale BSTOP after a restart must
+                # not end the replacement's innocent request on this slot
                 while True:
                     if not stop_sent and not going_solo and stop_soon is not None and stop_soon.is_set():
-                        self._send(f"BSTOP {slot}")         # the windows under way still come, then BDONE
+                        if self.proc is slot_proc:
+                            self._send(f"BSTOP {slot}")         # the windows under way still come, then BDONE
                         stop_sent = True
                     try:
-                        line = self.slot_q[slot].get(timeout=10.0)
+                        line = slot_queue.get(timeout=10.0)
                     except queue.Empty:
                         if cancel.is_set() and not stop_sent:
-                            self._send(f"BSTOP {slot}")
+                            if self.proc is slot_proc:
+                                self._send(f"BSTOP {slot}")
                             stop_sent = True
                         yield None
                         continue
@@ -1229,13 +1236,15 @@ class ProcessEngine:
                             out.append(t)
                             if cancel.is_set():
                                 if not stop_sent:
-                                    self._send(f"BSTOP {slot}")
+                                    if self.proc is slot_proc:
+                                        self._send(f"BSTOP {slot}")
                                     stop_sent = True
                                 continue
                             yield t
                         if not going_solo and not stop_sent and not cancel.is_set() and \
                                 self._may_go_solo(int(max_new) - len(out), solo_again, embeddings):
-                            self._send(f"BSTOP {slot}")         # alone now: continue solo
+                            if self.proc is slot_proc:
+                                self._send(f"BSTOP {slot}")         # alone now: continue solo
                             going_solo = True
                     elif line.startswith("BDONE "):
                         phase = "none"
