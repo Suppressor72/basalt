@@ -690,7 +690,18 @@ bool PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out,
     hold_[i_in] = 0;
     if (slot < 0) return true;
     res_[i_in] = kNotResident;                 // the primary computes it from now on
-    if (res_[i_out] >= 0 || blob == nullptr) return true;
+    if (res_[i_out] >= 0 || blob == nullptr) {
+        // nobody will take the unlinked slot below: return it to the spare pool (it leaked before, draining
+        // landing capacity a promotion at a time), unless an in-flight swap still writes it
+        bool inflight = false;
+        for (const auto& p : pending_)
+            if (p.second == slot) { inflight = true; break; }
+        if (!inflight)
+            for (const Evict& x : evicting_)
+                if (x.slot == slot) { inflight = true; break; }
+        if (!inflight) free_.push_back(slot);
+        return true;
+    }
     for (const auto& p : pending_)
         if (p.second == slot) return true;
     for (const Evict& x : evicting_)
@@ -758,21 +769,21 @@ bool PeerExperts::place(const std::vector<std::pair<int32_t, int32_t>>& want, in
     std::vector<int32_t> holder((size_t) cache_.slots(), -1);   // slot -> residency index
     for (size_t i = 0; i < res_.size(); ++i)
         if (res_[i] >= 0 && res_[i] < (int32_t) holder.size()) holder[(size_t) res_[i]] = (int32_t) i;
-    std::vector<int32_t> take_free;                             // free_ entries this round consumes
     std::vector<int8_t> placed((size_t) res_.size(), 0);        // an expert lands at most once this round
     std::vector<int8_t> slot_taken((size_t) cache_.slots(), 0); // a destination is claimed at most once
     std::vector<std::pair<int32_t, int32_t>> change;
+    const auto& lay0 = basalt::kernels::cpu::expert_layout();
     for (const auto& [slot, i] : want) {
         if (i < 0 || (size_t) i >= res_.size() || placed[(size_t) i]) continue;   // once per expert
+        const uint64_t need_b = lay0.blob_bytes(i / n_expert_);   // slots are sized per layer: never overrun one
         // a spare slot first: this tier grows (no resident loses its home); the picks keep the front slots
         bool landed_free = false;
         if (slot < 0) {
             for (size_t f = 0; f < free_.size(); ++f) {
                 const int32_t s = free_[f];
                 if (s >= 0 && s < (int32_t) slot_taken.size() && !slot_taken[(size_t) s] &&
-                        holder[(size_t) s] < 0 && res_[(size_t) i] < 0) {
+                        holder[(size_t) s] < 0 && res_[(size_t) i] < 0 && slot_capacity(s) >= need_b) {
                     change.emplace_back(s, i);
-                    take_free.push_back((int32_t) f);
                     slot_taken[(size_t) s] = 1;
                     placed[(size_t) i] = 1;
                     landed_free = true;
@@ -782,7 +793,7 @@ bool PeerExperts::place(const std::vector<std::pair<int32_t, int32_t>>& want, in
         }
         if (landed_free) continue;
         if (slot >= 0 && slot < (int32_t) slot_taken.size() && !slot_taken[(size_t) slot] &&
-                holder[(size_t) slot] != i) {
+                holder[(size_t) slot] != i && slot_capacity(slot) >= need_b) {
             change.emplace_back(slot, i);
             slot_taken[(size_t) slot] = 1;
             placed[(size_t) i] = 1;
@@ -810,11 +821,12 @@ bool PeerExperts::place(const std::vector<std::pair<int32_t, int32_t>>& want, in
     }
     if (!ck(cudaStreamSynchronize(refill_), "place", err)) return false;
     for (const auto& [slot, i] : done) res_[(size_t) i] = slot;
-    // the free slots this round consumed are no longer free; only those that landed in `valid`
-    // (a null-blob entry leaves its spare untouched)
-    if (!take_free.empty()) {
+    // the free slots this round consumed are no longer free; `done` (what actually landed and
+    // was published) decides - a null-blob entry leaves its spare untouched, and an explicit
+    // destination that already sat in free_ leaves it too (it is resident now)
+    {
         std::vector<int8_t> in_valid((size_t) cache_.slots(), 0);
-        for (const auto& [slot, i] : valid) in_valid[(size_t) slot] = 1;
+        for (const auto& [slot, i] : done) in_valid[(size_t) slot] = 1;
         std::vector<int32_t> keep;
         for (size_t f = 0; f < free_.size(); ++f)
             if (!(free_[f] >= 0 && free_[f] < (int32_t) in_valid.size() && in_valid[(size_t) free_[f]]))
@@ -853,13 +865,15 @@ bool PeerExperts::exclusive_place(const std::vector<std::pair<int32_t, int32_t>>
             bool found = false;
             for (size_t f = 0; f < free_.size(); ++f) {
                 const int32_t s = free_[f];
-                if (s >= 0 && s < (int32_t) slot_taken.size() && !slot_taken[(size_t) s] && holder[(size_t) s] < 0) {
+                if (s >= 0 && s < (int32_t) slot_taken.size() && !slot_taken[(size_t) s] && holder[(size_t) s] < 0 &&
+                        slot_capacity(s) >= (uint64_t) lay.blob_bytes(l)) {   // never overrun a smaller slot
                     dst = s; found = true; break;
                 }
             }
             if (!found) continue;
         } else {
             if (slot >= (int32_t) slot_taken.size() || slot_taken[(size_t) slot] || holder[(size_t) slot] == i) continue;
+            if (slot_capacity(slot) < (uint64_t) lay.blob_bytes(l)) continue;   // never overrun a smaller slot
             // preserve the victim FIRST: a RAM place of its own, its D2H copy landed and published,
             // before its slot is touched. Without a place the landing is skipped (never evict to nowhere).
             const int32_t victim = holder[(size_t) slot];
@@ -949,7 +963,8 @@ bool PeerExperts::exclusive_land_from_main(const std::vector<int32_t>& experts, 
         bool found = false;
         for (size_t f = 0; f < free_.size(); ++f) {
             const int32_t s = free_[f];
-            if (s >= 0 && s < (int32_t) taken.size() && !taken[(size_t) s]) {
+            if (s >= 0 && s < (int32_t) taken.size() && !taken[(size_t) s] &&
+                slot_capacity(s) >= (uint64_t) lay.blob_bytes(l)) {   // a small slot must not take a large expert
                 // D2D from the live main-card slot, before the shrink/loan destroys it
                 if (!ck(cudaMemcpyPeerAsync(cache_.device_slot(s), device_,
                                              main.device_slot(host_res[(size_t) i]), 0,
@@ -979,6 +994,12 @@ bool PeerExperts::exclusive_land_from_main(const std::vector<int32_t>& experts, 
     resident_ = 0;
     for (const int32_t r : res_) if (r >= 0) ++resident_;
     return true;
+}
+
+uint64_t PeerExperts::slot_capacity(int32_t slot) const {
+    const uint64_t* off = cache_.slot_offsets();
+    if (off == nullptr) return basalt::kernels::cpu::expert_layout().max_blob;   // one size fits all
+    return (uint64_t) (off[(size_t) slot + 1] - off[(size_t) slot]);
 }
 
 bool PeerExperts::sleep(std::string& err) {
@@ -1045,8 +1066,25 @@ bool PeerExperts::wake_wait(std::string& err) {
 bool PeerExperts::issue_pending(bool wait) {
     if (evicting_.empty()) return true;
     On on(device_);
-    if (wait) cudaEventSynchronize(evict_ev_);
-    else if (cudaEventQuery(evict_ev_) != cudaSuccess) return false;
+        if (wait) {
+            if (cudaEventSynchronize(evict_ev_) != cudaSuccess) {
+                // the victims' D2H copies are unproven: their RAM places cannot be trusted as copies.
+                // Drop the round without touching residency (the old residents stand; the reservations go back)
+                basalt::log::error("basalt serve", "peer experts: waiting for the evicted copies failed; the swap round was dropped");
+                for (const Evict& x : evicting_) {
+                    if (x.off != kHasPlace) fsrc_->spare_return(x.layer, x.off);
+                    bool other = false;   // an abandoned destination returns to the spares once nothing else owns it
+                    for (const auto& p : pending_)
+                        if (p.second == x.slot) { other = true; break; }
+                    if (!other)
+                        for (const Evict& y : evicting_)
+                            if (&y != &x && y.slot == x.slot) { other = true; break; }
+                    if (!other && res_[(size_t) (x.layer * n_expert_ + x.out)] != x.slot) free_.push_back(x.slot);
+                }
+                evicting_.clear();
+                return true;
+            }
+        } else if (cudaEventQuery(evict_ev_) != cudaSuccess) return false;
     // the victims are in RAM now: they are computed from there while their slots take the incoming experts
     const auto& lay = basalt::kernels::cpu::expert_layout();
     for (const Evict& x : evicting_) {
@@ -1054,6 +1092,13 @@ bool PeerExperts::issue_pending(bool wait) {
         // the slot may have been reassigned or its victim promoted since the round was planned
         if (res_[(size_t) (x.layer * n_expert_ + x.out)] != x.slot || (placed && !fsrc_->has_resident(x.layer, x.out))) {
             if (!placed) fsrc_->spare_return(x.layer, x.off);
+            bool other = false;   // a canceled swap was the slot's last owner only if nothing else still writes it
+            for (const auto& p : pending_)
+                if (p.second == x.slot) { other = true; break; }
+            if (!other)
+                for (const Evict& y : evicting_)
+                    if (&y != &x && y.slot == x.slot) { other = true; break; }
+            if (!other) free_.push_back(x.slot);
             continue;
         }
         const uint8_t* b = src_->blob(x.layer, x.in);
@@ -1081,8 +1126,20 @@ void PeerExperts::apply_pending(bool wait) {
     if (pending_.empty()) return;
     {
         On on(device_);
-        if (wait) cudaEventSynchronize(refill_ev_);
-        else if (cudaEventQuery(refill_ev_) != cudaSuccess) return;
+        if (wait) {
+            if (cudaEventSynchronize(refill_ev_) != cudaSuccess) {
+                // the refills are unproven: publishing a slot whose copy never landed serves stale bytes.
+                // The entries stay simply not resident (correct, slower); their arrival places stay held,
+                // and the abandoned destinations return to the spares (the stream has finished, errored)
+                basalt::log::error("basalt serve", "peer experts: waiting for the refills failed; nothing was published");
+                for (const auto& [i, slot] : pending_) {
+                    (void) i;
+                    free_.push_back(slot);
+                }
+                pending_.clear();
+                return;
+            }
+        } else if (cudaEventQuery(refill_ev_) != cudaSuccess) return;
     }
     for (const auto& [i, slot] : pending_) {
         res_[(size_t) i] = slot;

@@ -118,6 +118,9 @@ public:
     bool run_fetched(std::string& err);
     /// A slot's bytes for an expert of `layer`.
     static uint64_t slot_bytes(int64_t layer);
+    /// The bytes slot `slot` can hold (slots are sized per layer; a small slot must not take a
+    /// larger expert's copy - it would overrun into the next one).
+    uint64_t slot_capacity(int32_t slot) const;
     void close();
     /// The device bytes `open` allocates besides the expert slots (buffers and kernel scratch), taken before the
     /// slots are sized from what is left.
