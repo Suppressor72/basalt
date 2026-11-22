@@ -68,7 +68,9 @@ bool resident_spare_swaps(basalt::core::FileExpertSource& src, const std::vector
     return true;
 }
 
-// a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
+// a layer split's later stages keep a copy of the residency table on their devices, and swap on their own.
+// False when any copy of the table failed to land: the caller must not serve on tables it cannot prove
+// were published (cudaError_t: success is 0).
 bool QfnRuntime::res_upload() {
     bool ok = true;
     if (d_res != nullptr)
@@ -465,6 +467,7 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
     }
     xq_swapped += (int64_t) xq.size();
     xq_noplace += (int64_t) n_noplace;
+    xq_failed.assign(xq.size(), 0);   // set by the copy staging: a failed copy is never published below
     if (!xq.empty()) {
         cudaEventRecord(adapt_ev, adapt_stream);
         xq_stage = 1;
@@ -538,14 +541,20 @@ bool QfnRuntime::xq_advance(bool wait) {
                     const XSwap& x = xq[ord[k]];
                     const uint8_t* b = srcp->blob(x.layer, x.in);
                     if (b == nullptr || cudaMemcpyAsync(xcache.device_slot(x.slot), b, (size_t) lay2.blob_bytes(x.layer),
-                                                        cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess)
-                        basalt::log::warn("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",
+                                                        cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
+                        // the slot stays stale: never publish it (the mask the publish loop honors), and end the engine
+                        basalt::log::error("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",
                                      (int) x.layer, (int) x.slot, cudaGetErrorString(cudaGetLastError()));
+                        xq_failed[(size_t) ord[k]] = 1;
+                        fatal = true;
+                    }
                     if (pw != nullptr && (k + 1 == ord.size() || xq[ord[k + 1]].layer != x.layer) &&
                         cudaMemcpyAsync(ver.landed_words() + x.layer, pw + g.n_layers, 4, cudaMemcpyHostToDevice,
-                                        adapt_stream) != cudaSuccess)
-                        basalt::log::warn("basalt serve", "the landed word's copy failed (layer %d): %s", (int) x.layer,
-                                     cudaGetErrorString(cudaGetLastError()));
+                                        adapt_stream) != cudaSuccess) {
+                        basalt::log::error("basalt serve", "the landed word's copy failed (layer %d, slot %d): %s",
+                                     (int) x.layer, (int) x.slot, cudaGetErrorString(cudaGetLastError()));
+                        fatal = true;
+                    }
                 }
                 cudaEventRecord(adapt_ev, adapt_stream);
             };
@@ -565,7 +574,9 @@ bool QfnRuntime::xq_advance(bool wait) {
     // its gate/up launches wait for them, and what needs them done waits in xq_settle
     if (nowait && std::any_of(xq.begin(), xq.end(), [](const XSwap& x) { return x.p2p; }))
         cudaEventSynchronize(p2p_ev);   // a promotion's peer slot is refilled below
-    for (const XSwap& x : xq) {
+    for (size_t xi = 0; xi < xq.size(); ++xi) {
+        const XSwap& x = xq[xi];
+        if (xi < xq_failed.size() && xq_failed[xi]) continue;   // its copy never landed: publishing it would serve stale bytes
         host_res[(size_t) x.layer * g.n_expert + x.in] = x.slot;
         if (x.xchg && !x.p2p) src.spare_release(x.layer, x.in);
         if (nowait) xq_released.emplace_back(x.layer, x.in);

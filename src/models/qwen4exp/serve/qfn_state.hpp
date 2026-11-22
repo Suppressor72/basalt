@@ -286,6 +286,7 @@ private:
     bool peer_excl{};
     bool xq_across{};
     std::vector<XSwap> xq{};
+    std::vector<int8_t> xq_failed{};   // per-xq: its copy never landed - the publish loop must skip it
     int xq_stage{};
     bool xq_saturated{};
     // since the start: the swaps the rounds queued, and those a round left for a later one (no free RAM place)
