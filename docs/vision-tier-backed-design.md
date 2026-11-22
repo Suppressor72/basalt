@@ -1,5 +1,21 @@
 # Design: tier-backed vision under zero-RAM exclusive mode
 
+STATUS: IMPLEMENTED and live on the daily driver since 2026-11-22. Build lineage (all
+sha256-verified; deterministic builds — a clean rebuild of the final tree reproduces the
+final hash):
+
+| build | role |
+|---|---|
+| 27754059 | the frozen pre-work baseline (snapshots/basalt-known-good-20261117) |
+| 6839e5ad | phases 1-2 (preserve, fatal channel, transactional restore) |
+| b077133d | + the full-diff review's fix set |
+| 1f3745e7 | + the final re-review's fix set (first production flip) |
+| 22c5d8f4 | + the convergence fixes — the promoted production build |
+
+The implementation record with measured numbers is docs/vision/implementation.md; the
+multi-review history (five adversarial passes, findings and dispositions) is preserved in
+the work log alongside the bench artifacts outside the repo.
+
 ## Need
 
 Basalt-served Qwen3.8-Flash-Next becomes the daily driver; vision must be part of the STANDARD
@@ -82,6 +98,64 @@ page cache warm: still slower than D2D + it dirties 10+ GiB of page cache (RAM w
 - res_upload() timing: publish tier residency before attach (decode may run between?).
 - Concurrency: enc_command runs between requests (script command); no decode in flight - but
   verify the same assumption the prompt path makes.
+
+## D6: tier-copy ownership and reclamation (decided 2026-11-22, phase 3.1)
+
+Ownership: after a PROVEN main-card restore (or refill), the main-card copy is the
+authoritative one; a tier copy of a main-resident expert is a duplicate - a cache of the
+displacement history, not a source of truth. Decode reads main residency before tiers
+(cleared in the zero-RAM piece-2 review), so a duplicate can be forgotten without any
+copy: the expert still serves from main.
+
+Retention is the default, because it is what makes repeated displacements cheap: the 2.5
+recovery image preserved 24 of 458 experts in 29 ms (vs 718 ms cold) precisely because
+434 of the displaced set was already duplicated from earlier same-geometry requests.
+Eager release after each restore would re-pay the full landing on every repeat -
+rejected on that measurement.
+
+Reclamation is LAZY, at the moment a preservation landing needs spares and the tier's
+free list is empty: scan the tier's residency for duplicates (tier holds it AND the main
+card holds it), forget them (res_ = -1, slot rejoins free_), and retry the landing.
+Refusal (D5) happens only when free spares PLUS reclaimable duplicates cannot cover the
+need. The scan is a table walk - microseconds against a multi-hundred-ms landing batch.
+
+Safety (learned the hard way - two caught bugs): reclamation runs ONLY inside the
+encoder's enc_command, whose entry drains everything (apply_pending, xq_drain,
+cudaDeviceSynchronize) and refuses when a prompt loan is out - the one place where no
+fill_from_tier or PeerStage read can be in flight on a slot being freed (landings write
+FREE slots, reads read HELD slots; reclaim must never turn a held slot free while a read
+holds it, and the KV/prompt landing sites run beside streaming slots, so they never
+reclaim). The API boundary requires the caller's FULL destruction set as the protect
+list. Slot capacity is per layer: the landing checks a free slot's capacity against the
+incoming expert's blob before copying (a reclaimed small slot must not take a large
+expert - it would overrun its neighbor). Capacity policy: an image whose preservation
+cannot land REFUSES (never the mmap fallback the original design text below prescribed -
+superseded by plan D5 after the 0.2 measurements). Bound: spares + reclaimable
+duplicates cover any preservation need while the main cache exists - refusal stays
+structurally unreachable under exclusive full coverage (the ~6.4K tier-2 spares hold
+duplicates in steady state; the landing capacity-check may strand an oversize expert
+on a small-slot-only tier, which falls back to the next tier or the D5 refusal).
+
+Validation (3.2's job): the churn soak asserts THIS invariant - per-tier free-slot and
+duplicate-count trajectories stay bounded, the deliberate near-exhaustion test drives
+spares toward zero and must show reclamation (not refusal) with text service unbroken.
+
+## Implementation notes (2026-11-17, phase 1)
+
+- Preservation refusal DIFFERS from the prompt loan by design (plan D5): a prompt loan whose
+  tier preservation runs out WARNS and proceeds (the mmap refills the lent slots; a request's
+  cost, not the engine's — prompt.cpp). An image REFUSES before borrowing: images are rare,
+  and the ~1-11 GiB synchronous mmap restore an accepted image would run (measured 0.2:
+  1,860 ms refill / 1.13 GiB file reads for ONE 1024px image at 59% cache warmth) stalls text
+  service behind it. Not a mirror — a deliberate asymmetry.
+- Enqueue-failure handling (plan 1.2a): the failing tier's landing stream is DRAINED
+  (PeerExperts::read_wait — the same stream exclusive_land_from_main enqueues on) before the
+  refusal; landings earlier tiers already committed stay published (harmless duplicates).
+  A drain failure IS fatal since 2.1: `ERR fatal: <message>` on stdout (the server's pump
+  terminates the process on that prefix and restarts a fresh engine; the engine also exits
+  itself, code 2, without another command or the graceful flush).
+- Scope: the preservation pass and its refusals run only under exclusive tiers
+  (peer.valid() && peer.exclusive()). Non-exclusive boots keep the RAM-complement restore.
 
 ## Codex review verdict: APPROVE WITH REVISIONS (2026-11-17) — all accepted
 

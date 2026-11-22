@@ -52,7 +52,8 @@ first-class on this configuration.
 
 Documents, in precedence order (higher wins on any conflict - older docs contain superseded
 text by design and their stale sections are NOT instructions):
-  1. docs/vision-implementation-plan.md  - v2 phased checklist; AUTHORITATIVE; execute in
+  1. docs/vision/implementation.md  - the implemented record (the phased plan it executed
+     was folded into it at closeout; the full work log lives outside the repo)
      order, phases 0-5. Check off each step and log results in the step's section - the file
      is the work log. Pending decisions D4/D6: measure first, then decide in the table.
      Freeze every numeric gate (latency limits, pause bounds, tolerances) BEFORE the
