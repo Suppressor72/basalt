@@ -69,13 +69,15 @@ bool resident_spare_swaps(basalt::core::FileExpertSource& src, const std::vector
 }
 
 // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
-void QfnRuntime::res_upload() {
+bool QfnRuntime::res_upload() {
+    bool ok = true;
     if (d_res != nullptr)
-        res_put(d_res);
+        ok = res_put(d_res) == cudaSuccess;
     for (auto& st : stages) {
         const basalt::core::OnDevice on(st->dev);
-        res_put(st->d_res);
+        ok = (res_put(st->d_res) == cudaSuccess) && ok;
     }
+    return ok;
 }
 
 // the peer tiers take the next most-routed CPU misses: each passes over what the primary (r0) or another tier

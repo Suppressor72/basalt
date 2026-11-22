@@ -131,13 +131,15 @@ bool QfnRuntime::kv_drain(std::string& e) {
 // back: each with the expert it held, or (when that one is resident again, or has no RAM copy any more) the
 // layer's most-routed expert that no GPU holds and RAM does
 bool QfnRuntime::cache_regrow(std::string& e) {
-    if (!xcache.segmented() || xcache.mapped_bytes() >= xcache.full_bytes()) return true;
+    if ((!xcache.segmented() || xcache.mapped_bytes() >= xcache.full_bytes()) && vram_evicted.empty()) return true;
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     const int64_t room = (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20);
-    if (room <= 0) return true;
-    std::string gerr;
-    (void) xcache.grow(xcache.mapped_bytes() + room, gerr);   // what it could not map stays with the driver
+    if (room > 0) {
+        std::string gerr;
+        (void) xcache.grow(xcache.mapped_bytes() + room, gerr);   // what it could not map stays with the driver
+    }
+    // no room to GROW still refills what earlier rounds left mapped-but-empty: the records survive until filled
     const int64_t live = xcache.slots();
     auto usable = [&](int64_t j) {
         const int64_t l = j / g.n_expert, ex = j % g.n_expert;
@@ -153,22 +155,25 @@ bool QfnRuntime::cache_regrow(std::string& e) {
         return true;
     };
     std::vector<std::pair<int32_t, int32_t>> keep_out;
+    std::vector<std::pair<int32_t, int32_t>> refilled;   // (expert, slot): resident only once both streams prove it
+    std::vector<int8_t> picked(host_res.size(), 0);   // one expert per regrow: two slots claiming it strand one
     bool any_tier_fill = false;   // any regrow refill came D2D from a tier (adapt_stream, synced below)
     std::string ferr;
     for (const auto& [i, slot] : vram_evicted) {
         if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
         const int64_t layer = i / g.n_expert;
-        int64_t pick = usable(i) ? i : -1;
+        int64_t pick = usable(i) && !picked[(size_t) i] ? i : -1;
         if (pick < 0) {
             float best = -1.0f;
             for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                 const int64_t j = layer * g.n_expert + ex;
-                if (!usable(j)) continue;
+                if (!usable(j) || picked[(size_t) j]) continue;
                 const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) j];
                 if (u > best) { best = u; pick = j; }
             }
         }
         if (pick < 0) continue;
+        picked[(size_t) pick] = 1;
         // the owning tier fills the slot directly (D2D, no host transit) when it holds the expert;
         // the host copy is the fallback for an expert no GPU holds
         bool via_tier = fill_from_tier(slot, layer, pick % g.n_expert, adapt_stream);
@@ -180,18 +185,24 @@ bool QfnRuntime::cache_regrow(std::string& e) {
                 return false;
             }
         }
-        host_res[(size_t) pick] = slot;
+        refilled.emplace_back((int32_t) pick, slot);
         if (via_tier) any_tier_fill = true;
     }
-    // the D2D refills run on adapt_stream, the host ones on stream 0: wait for both before the
-    // residency tables upload (a published slot whose bytes have not landed is a wrong answer)
+    // the D2D refills run on adapt_stream, the host ones on stream 0: wait for both before ANY residency is
+    // published - a slot claimed resident whose bytes have not landed is a wrong answer. An entry the syncs did
+    // not prove stays simply not-resident (its expert is on a tier or in the file: slower, never wrong).
     if (any_tier_fill && cudaStreamSynchronize(adapt_stream) != cudaSuccess) {
         e = "elastic KV: waiting for a tier refill failed: " + std::string(cudaGetErrorString(cudaGetLastError()));
         return false;
     }
-    vram_evicted.swap(keep_out);
     if (!xcache.sync_queued(ferr)) { e = "elastic KV: " + ferr; return false; }
-    res_upload();
+    for (const auto& [pick, slot] : refilled) host_res[(size_t) pick] = slot;   // proven complete, all of them
+    vram_evicted.swap(keep_out);   // after the syncs: a failure above leaves the records retryable
+    if (!res_upload()) {   // the device tables are what decode reads: divergence is untrusted
+        e = "elastic KV: publishing the regrown residency failed";
+        fatal = true;
+        return false;
+    }
     relend();
     return true;
 }
@@ -514,8 +525,8 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
             }
             (void) landed_all;
         }
-        if (!xcache.shrink(keep, e)) return false;
-        const int64_t live = xcache.slots();
+        bool shrunk = xcache.shrink(keep, e);
+        const int64_t live = xcache.slots();   // a partial shrink still moved the live boundary
         std::vector<int32_t> off;
         for (size_t i = 0; i < host_res.size(); ++i)
             if (host_res[i] >= live) {
@@ -523,7 +534,9 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
                 host_res[i] = basalt::core::kNotResident;
                 off.push_back((int32_t) i);
             }
-        res_upload();
+        if (!res_upload()) { e = "elastic KV: publishing the shrunken residency failed"; fatal = true; return false; }
+        if (!shrunk)
+            { e = "elastic KV: " + e; return false; }   // residency reconciled and published above either way
         relend();
         // a long prompt's cells take a block of CUDA0's cache: its experts go to the peer; a short request's few
         // are left to the adaptive rounds
