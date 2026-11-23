@@ -638,9 +638,13 @@ class ProcessEngine:
         taken here too (a decoding slot pauses for the encode). ValueError carries the engine's refusal."""
         return self._encode("ENC " + " ".join(f"{img} {out}" for img, out in jobs), len(jobs), "image", timeout)
 
+    VIDEO_ENCODE_S = 1800.0   # a video's reply follows its whole decode: up to 600 s of source, CPU-walked at worst
+
     def encode_video(self, video, out, words: str = "", timeout: float | None = None) -> str:
         """ENCV: the engine's in-process encoder reads the video file and writes one record per group to `out`; its
-        `OK <groups> <nx> <ny> <ms> <time,...>` line. As encode_images otherwise."""
+        `OK <groups> <nx> <ny> <ms> <time,...>` line. As encode_images otherwise, but the default deadline
+        allows a full supported source to decode before the engine is retired."""
+        timeout = self.VIDEO_ENCODE_S if timeout is None else timeout
         return self._encode(f"ENCV {video} {out} {words}".rstrip(), 1, "video", timeout)[0]
 
     def _encode(self, command: str, replies: int, what: str, timeout: float | None) -> list[str]:
@@ -1535,6 +1539,13 @@ class ProcessEngine:
         except (OSError, AttributeError, subprocess.TimeoutExpired):
             pass
         return EngineSilent(f"{what}; the server ended the engine")
+
+    def reap(self) -> None:
+        """Close the child of an engine that already ended (a retirement, a stall, a crash): it may still be
+        releasing GPU/RAM, and the load path's free-VRAM check would otherwise blame another program and
+        keep rejecting the restart that cleans it up. A never-started engine has nothing to reap."""
+        if getattr(self, "proc", None) is not None and not self.alive():
+            self.close()   # EngineStuck here means it is genuinely still exiting: the honest answer
 
     def close(self):
         """End the engine: QUIT, then terminate, then kill, 20 s each; EngineStuck if it still runs."""
