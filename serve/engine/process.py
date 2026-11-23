@@ -456,6 +456,8 @@ class ProcessEngine:
             if "issue #29" in line:
                 return "the engine's watchdog stopped it: " + line.strip()
         proc = self.proc                                 # None between restart's close and start
+        if proc is None:
+            proc = getattr(self, "_reaped", None)        # a reaped child keeps its exit status
         rc = proc.poll() if proc is not None else None
         if rc is None:
             status = "the engine ended (no exit status)"
@@ -1543,8 +1545,10 @@ class ProcessEngine:
     def reap(self) -> None:
         """Close the child of an engine that already ended (a retirement, a stall, a crash): it may still be
         releasing GPU/RAM, and the load path's free-VRAM check would otherwise blame another program and
-        keep rejecting the restart that cleans it up. A never-started engine has nothing to reap."""
+        keep rejecting the restart that cleans it up. The child is kept for death_note: close() clears
+        self.proc, which would turn a crash's exit status into "no exit status"."""
         if getattr(self, "proc", None) is not None and not self.alive():
+            self._reaped = self.proc                     # its returncode survives the close
             self.close()   # EngineStuck here means it is genuinely still exiting: the honest answer
 
     def close(self):
