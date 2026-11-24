@@ -41,6 +41,12 @@ class ModelBusy(RuntimeError):
     """A model control was refused because requests are active or queued."""
 
 
+class KvBusy(RuntimeError):
+    """No room for this request's K/V right now (the sessions' budget, or the expert cache's floor), and the cells to
+    free belong to sessions that are decoding now: the request can be sent again once they end or park (a 503, not
+    the request's fault)."""
+
+
 class EngineSilent(EngineDied):
     """The engine was silent too long (or ignored a STOP) and the server ended it; the next request restarts it."""
 

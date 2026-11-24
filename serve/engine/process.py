@@ -43,7 +43,7 @@ from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logpro
     token as logprob_token
 from serve.engine import lifeline, suspend
 from serve.engine.flags import flag_value
-from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, split_err
+from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, KvBusy, split_err
 from serve.engine.slots import AdmissionQueue
 from serve.prompt import PromptText
 from serve.util.console import tagged
@@ -164,12 +164,19 @@ FATAL_PREFIXES = ("ERR fatal: ", "ERR verify: timed out at layer ", "ERR verify 
 REQUEST_ERRS = ("prompt (", "bad request:", "sampling ", "logit_bias:", "grammar:", "ppl:",
                 "a token id is outside the vocabulary", "this engine was started without --vision",
                 "the prompt cannot end in an image")
+# The K/V room refusals: the engine already took the other sessions' spare cells and parked the idle ones before it
+# says either, so what is left is held by sessions decoding now. Neither the request's fault nor a failure: a 503.
+KV_BUSY_PREFIX = "elastic KV: "
+KV_BUSY_MARKS = ("past the --kv-max-mib",                     # the sessions' K/V together would pass the budget
+                 "would take the expert cache below")        # it would leave the expert cache under its floor
 
 
 def request_err(err: str, shown: str | None = None) -> ValueError:
     """The exception for a request's ERR text, raised with `shown` when given: ValueError when the request caused it,
-    else EngineError."""
+    else EngineError, except a K/V room refusal, which is KvBusy (send the request again later)."""
     message = split_err(err)[2]
+    if message.startswith(KV_BUSY_PREFIX) and any(mark in message for mark in KV_BUSY_MARKS):
+        return KvBusy(message if shown is None else shown)
     return (ValueError if message.startswith(REQUEST_ERRS) else EngineError)(message if shown is None else shown)
 
 

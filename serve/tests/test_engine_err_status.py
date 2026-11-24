@@ -9,7 +9,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from serve.engine.errors import EngineError  # noqa: E402
+from serve.engine.errors import EngineError, KvBusy  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import request_err  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
@@ -21,6 +21,10 @@ ROOT = Path(__file__).resolve().parents[2]
 CTX = 4096
 FAILED = "verify: a device wait timed out (mid chain: kind 2, line 69, block 3); the window is discarded; restart the engine"
 REFUSED = "prompt (5000 tokens) + max_new (20) exceeds the context (4096)"
+KV_BUSY = ("elastic KV: 172527 cells would take the sessions' KV past the --kv-max-mib 12288 budget "
+           "(13372 MiB with this request)")
+KV_FLOOR = ("elastic KV: 245766 cells of KV (+76 MiB) would take the expert cache below the 292 slots the next "
+            "prompt chunk needs (296 now, 0 MiB free above the reserve)")
 BODIES = [("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 20}),
           ("/v1/messages", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 20}),
           ("/v1/responses", {"input": "hi", "max_output_tokens": 20})]
@@ -92,6 +96,22 @@ class EngineErrStatus(unittest.TestCase):
         for path, code, text in self.statuses(REFUSED):
             self.assertEqual(code, 400, (path, text))
             self.assertIn("exceeds the context", text, path)
+
+    def test_a_kv_room_refusal_is_a_503(self):
+        # both room refusals: the sessions' budget, and the expert cache's floor. The cells to free belong to sessions
+        # decoding now: not this request's fault, not a failure - send it again
+        for err in (KV_BUSY, KV_FLOOR):
+            self.assertIsInstance(request_err(err), KvBusy, err)
+            for path, code, text in self.statuses(err):
+                self.assertEqual(code, 503, (path, text))
+                self.assertIn("send the request again later", text, path)
+
+    def test_another_kv_failure_is_still_a_500(self):
+        for err in ("elastic KV: the sessions' K/V could not be mapped", "elastic KV: refilling the cache failed: x",
+                    "elastic KV: an adaptive swap failed", "elastic KV: a prompt's loan is still out"):
+            self.assertIsInstance(request_err(err), EngineError, err)
+        for path, code, text in self.statuses("elastic KV: refilling the cache failed: x"):
+            self.assertEqual(code, 500, (path, text))
 
 
 if __name__ == "__main__":

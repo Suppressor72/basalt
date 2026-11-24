@@ -18,7 +18,7 @@ from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
 from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.api.documents import sources as document_sources
-from serve.engine.errors import ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
+from serve.engine.errors import ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, KvBusy, ModelBusy
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
@@ -524,6 +524,8 @@ def make_handler(target: Service | Router):
                 self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
             except (GpuBusy, EngineStarting) as e:
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+            except KvBusy as e:                                # the other sessions' K/V: send it again once they end
+                self._json(503, {"error": {"type": "server_error", "message": f"{e}; send the request again later"}})
             except EngineDied as e:                          # before the answer started
                 self._json(503, {"error": {"type": "server_error", "message": f"{e}; the next request restarts it"}})
             except EngineStuck as e:                         # the engine could not be ended
@@ -696,6 +698,9 @@ def make_handler(target: Service | Router):
             except OSError:
                 cancel.set()                                 # client left: stop the engine
                 chunks.close()
+            except KvBusy as e:                              # mid-stream: the other sessions' K/V, send it again later
+                err = {"error": {"type": "server_error", "message": f"{e}; send the request again later"}}
+                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
             except EngineDied as e:                          # mid-stream
                 err = {"error": {"type": "server_error", "message": f"{e}; the next request restarts it"}}
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
@@ -772,6 +777,8 @@ def make_handler(target: Service | Router):
             except OSError:
                 cancel.set()                                 # client left: stop the engine
                 items.close()
+            except KvBusy as e:                              # mid-stream: the other sessions' K/V, send it again later
+                self._responses_failed(asm, f"{e}; send the request again later", "server_error", send)
             except EngineDied as e:                          # mid-stream: response.failed
                 self._responses_failed(asm, f"{e}; the next request restarts it", "server_error", send)
             except ValueError as e:                          # engine ERR after the stream started
@@ -904,6 +911,10 @@ def make_handler(target: Service | Router):
             except OSError:
                 cancel.set()
                 events.close()
+            except KvBusy as e:                             # mid-stream: the one error a client should send again
+                # overloaded_error is the type the Anthropic client retries; api_error it does not
+                err = {"type": "error", "error": {"type": "overloaded_error", "message": str(e)}}
+                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except EngineDied as e:                          # mid-stream: an Anthropic error event
                 err = {"type": "error", "error": {"type": "api_error", "message": f"{e}; the next request restarts it"}}
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
