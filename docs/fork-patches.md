@@ -1,0 +1,156 @@
+# Fork patches: what differs from upstream, and why
+
+This fork carries local patches on top of jesdga95/basalt `main`. Commits and files do not separate
+them (several share the same source files), so this index is the list: one section per patch with
+what it changes, why it exists, how it switches on, where it lives, its evidence, its upstream
+status and its open items. The design and measurement records stay in each patch's own doc; this
+page only points at them.
+
+- A commit that adds or changes a patch updates its section in the same commit.
+- An upstream status changes only with a PR link or a stated reason.
+- Work logs and review transcripts stay outside the repo.
+- To learn whether a behaviour is ours: `git grep -n "<text>" origin/main -- src serve`. No hit
+  means the fork added it; a hit means upstream has it (`git diff origin/main -- <file>` to compare).
+
+Status: **live** in production here · upstream **merged** · **PR open** · **candidate** (worth
+submitting, not yet submitted) · **fork-only** (not meant for upstream as it stands) · **not built**.
+
+## At a glance
+
+| # | Patch | Switched on by | Upstream |
+|---|---|---|---|
+| 1 | Several exclusive expert tiers | `--peer-device` | fork-only |
+| 2 | Cold-tail placement | `--peer-cold-tail` | candidate |
+| 3 | Tier landing and the K/V budget | `--peer-landing`, `--kv-max-mib` | candidate, gates open |
+| 4 | Zero-RAM expert operation | automatic with 1-3 | fork-only by design |
+| 5 | Fast-pair prompt split beside a slow tier | automatic | candidate, unmeasured |
+| 6 | Tier-backed vision | `--vision dynamic` (upstream's flag) with 1-4 | slice merged (PR #576) |
+| 7 | Engine correctness fixes | always on | candidates |
+| 8 | Wrapper: fatal channel, batch readers | automatic | slice merged (PR #576) |
+| 9 | Wrapper: a K/V room refusal is retryable | automatic | candidate (upstream #148) |
+| 10 | Backports | - | already upstream |
+| 11 | Designed, not built; not yet audited | - | - |
+
+The four engine flags this fork adds (`--peer-device`, `--peer-cold-tail`, `--peer-landing`,
+`--kv-max-mib`) are all off by default. Patches 5, 7, 8 and 9 have no switch.
+
+## 1. Several exclusive expert tiers
+
+- **What:** `--peer-exclusive` with more than one expert tier: each tier's experts live only in
+  its VRAM, with ownership, placement and refills across tiers.
+- **Why:** it lets every expert live in GPU memory on three cards, which patch 4 needs.
+- **Where:** `src/core/peer_experts.cpp`, `src/models/qwen4exp/load/resident_plan.cpp`,
+  `src/models/qwen4exp/serve/{tiers,kv,prompt}.cpp`, and the check in
+  `src/models/qwen4exp/cli/options.cpp` by which upstream refuses a second tier.
+- **Upstream:** fork-only so far. Upstream refuses `--peer-exclusive` with more than one peer card
+  ("--peer-exclusive runs with one peer card").
+- **Open:** entangled with 3 and 4; no separable slice identified.
+
+## 2. Cold-tail placement
+
+- **What:** the slowest card takes only the coldest-ranked experts; the faster cards keep the rest.
+- **Why:** a slow card holding hot experts taxes every decode window. Measured on the exclusive
+  configuration without it: decode about 55% slower.
+- **Upstream:** candidate. The roadmap's own rule: propose it as a placement policy derived from
+  measured cost, not as a knob, because the rulebook keeps one fast path. No help or config-table
+  entry yet.
+- **Doc:** docs/multi-tier-decode-roadmap.md (Fix 2).
+
+## 3. Tier landing and the K/V budget
+
+- **What:** spare slots on each tier take the experts that K/V growth pushes off the main card,
+  copied before the slot is destroyed; `--kv-max-mib` caps the sessions' K/V together.
+- **Why:** with no RAM copy (patch 4) a displaced expert needs a home, and the budget keeps
+  displacement within what the spares hold. Upstream needs no such cap: its RAM copy absorbs
+  displaced experts, so its only limit is the expert cache's floor.
+- **Where:** `exclusive_land_from_main` and `reclaim_duplicates` (peer_experts.cpp); `kv_fit` and
+  `cache_regrow` (kv.cpp); the lend path (prompt.cpp); the encoder's preserve loop (vision.cpp).
+- **Evidence:** the fix 6 record (the landing A/B; 2 GPUs against 3); the vision churn soak
+  (33 of 33 requests, 54 reclaims, greedy output unchanged).
+- **Upstream:** candidate. Its own gate list is open: greedy parity with the flag on and off, ABBA
+  repeats, the spare-exhaustion path, sleep/wake and prompt-loan interaction.
+- **Open:** docs/fix6-tier-landing-proposal.md is gitignored (533 lines); fold its durable content
+  into a tracked doc. The budget is shared by every conversation, so concurrent long sessions are
+  refused together (patch 9 makes that retryable).
+
+## 4. Zero-RAM expert operation
+
+- **What:** no RAM copy of the experts. With every expert on the GPUs, the RAM complement and the
+  lend region are not allocated; lent, evicted and regrown slots refill from the tiers.
+- **Why:** frees about 23 GiB of RAM on this machine.
+- **On:** automatic once patches 1-3 put every expert in GPU memory.
+- **Cost:** long-prompt prefill runs at about half the speed of the RAM-complement build, and two
+  thirds of tier traffic is experts re-streamed per chunk.
+- **Upstream:** fork-only by design; it depends on patches 1-3.
+- **Open:** the prefill remedy is not chosen (step 2 of the doc).
+- **Doc:** docs/zero-ram-experts-proposal.md.
+
+## 5. Fast-pair prompt split beside a slow tier
+
+- **What:** adding a capacity card does not remove the fast pair's eligibility for the prompt split.
+- **Upstream:** candidate, unmeasured: no isolated measurement that would change upstream's default.
+- **Open:** the commit range and the upstream behaviour it differs from were not re-verified for
+  this index.
+- **Doc:** docs/multi-tier-decode-roadmap.md (Fix 4).
+
+## 6. Tier-backed vision
+
+- **What, why, evidence, open items:** docs/vision/implementation.md.
+- **Upstream:** the wrapper slice is merged (PR #576). Preserve-before-lend and duplicate
+  reclamation depend on patches 1 and 3: fork-only as they stand.
+
+## 7. Engine correctness fixes
+
+These change no policy; each closes a path that could serve stale bytes as an expert or keep
+serving on a cache that cannot be trusted. All were found by review or by test during the vision
+work.
+
+- Residency is published only after its copies are proven: `cache_regrow`, the K/V shrink site,
+  and a checked `res_upload` (kv.cpp, tiers.cpp).
+- A failed adaptive-swap copy is never published (`xq_failed`, tiers.cpp).
+- A tier slot's capacity is checked at every placement (`slot_capacity`, peer_experts.cpp); slots
+  are sized per layer.
+- A pending tier event that fails publishes nothing (`apply_pending`, `issue_pending`).
+- **Upstream:** candidates, each a small adaptation to upstream's layout. The last one sits on
+  paths that the zero-RAM configuration does not reach: code-verified only.
+
+## 8. Wrapper: fatal channel and batch readers
+
+- **Fatal channel:** an engine command that finds the runtime untrusted prints `ERR fatal:`, exits
+  without the graceful flush, and the server restarts a fresh engine (`Flow::fatal`;
+  `FATAL_PREFIXES` in serve/engine/process.py). Fork-only: its callers are the tier restore paths.
+- **Batch readers:** a batch stream's read loop is bound to its engine's queue and process.
+  Partial: the admission window and the cleanup paths are still open
+  (docs/batch-reader-generation-binding.md).
+- **Upstream:** merged slice: retiring the engine on an encode timeout, per-run death diagnostics,
+  and reaping an ended engine before the free-VRAM check (PR #576).
+
+## 9. Wrapper: a K/V room refusal is retryable
+
+- **What:** both refusals that say there is no room for a request's K/V now (the budget; the expert
+  cache's floor) raise `KvBusy`: a 503 before a stream opens, and inside a stream an error event
+  that says to send the request again (`overloaded_error` on the Anthropic API).
+- **Why:** the engine has already taken other sessions' spare cells and parked idle conversations;
+  what remains is held by sessions decoding now. Reported as a generic engine failure, clients
+  treat it as final.
+- **Upstream:** candidate. Upstream has the cache-floor refusal and reports it the same way; a user
+  hit it in upstream #148.
+- **Open:** not confirmed that a client retries the in-stream error on chat completions. The 503
+  for a request that is not streamed is certain.
+
+## 10. Backports
+
+Already upstream; drop them at the next sync: sampling-stream ordering (upstream 4add2c5b), the
+grammar dead end (8769d6ba), `/slots` (50b45d13).
+
+Follow-on that is not upstream: the batch path emitted the refused token before the terminal
+error; corrected locally in 79c071e42. Candidate; not re-verified on current upstream.
+
+## 11. Designed, not built; not yet audited
+
+- A bounded RAM duplicate of the slow tier's streamed experts: reviewed, rejected as written, not
+  implemented (docs/slow-tier-duplicate-design.md).
+- Roadmap items with no status confirmed here: service-cost weighting (Fix 3), sparse participation
+  (Fix 5); reservation ordering (Fix 1) was partly refuted by a control experiment.
+- The rest of the local history (about 2,700 commits by hash) is not classified here, nor are the
+  eight flags upstream has that this fork lacks.
