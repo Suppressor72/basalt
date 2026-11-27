@@ -63,15 +63,19 @@ The four engine flags this fork adds (`--peer-device`, `--peer-cold-tail`, `--pe
 - **Why:** with no RAM copy (patch 4) a displaced expert needs a home, and the budget keeps
   displacement within what the spares hold. Upstream needs no such cap: its RAM copy absorbs
   displaced experts, so its only limit is the expert cache's floor.
-- **Where:** `exclusive_land_from_main` and `reclaim_duplicates` (peer_experts.cpp); `kv_fit` and
-  `cache_regrow` (kv.cpp); the lend path (prompt.cpp); the encoder's preserve loop (vision.cpp).
+- **Where:** the preservation walk `preserve_on_tiers` (serve/expert_residency.hpp) over
+  `exclusive_land_from_main` and `reclaim_duplicates` (peer_experts.cpp), called from `kv_fit`
+  (kv.cpp), the lend path (prompt.cpp) and the image encoder (vision.cpp); `cache_regrow` (kv.cpp).
 - **Evidence:** the fix 6 record (the landing A/B; 2 GPUs against 3); the vision churn soak
   (33 of 33 requests, 54 reclaims, greedy output unchanged).
 - **Upstream:** candidate. Its own gate list is open: greedy parity with the flag on and off, ABBA
   repeats, the spare-exhaustion path, sleep/wake and prompt-loan interaction.
 - **Open:** docs/fix6-tier-landing-proposal.md is gitignored (533 lines); fold its durable content
   into a tracked doc. The budget is shared by every conversation, so concurrent long sessions are
-  refused together (patch 9 makes that retryable).
+  refused together (patch 9 makes that retryable). The elastic K/V offers every displaced expert
+  to the tiers, including ones a tier already holds, so it can land a second copy of an expert
+  into a spare slot; the prompt loan and the image encoder skip those. Not changed with the walk:
+  it moves placement on the success path and needs its own measurement.
 
 ## 4. Zero-RAM expert operation
 
@@ -97,12 +101,13 @@ The four engine flags this fork adds (`--peer-device`, `--peer-cold-tail`, `--pe
 
 - **What, why, evidence, open items:** docs/vision/implementation.md.
 - **Upstream:** the wrapper slice is merged (PR #576). Preserve-before-lend and duplicate
-  reclamation depend on patches 1 and 3: fork-only as they stand.
+  reclamation depend on patches 1 and 3: fork-only as they stand. The walk itself is shared
+  with the elastic KV and the prompt loans (patch 3).
 
 ## 7. Engine correctness fixes
 These change no policy; each closes a path that could serve stale bytes as an expert or keep
 serving on a cache that cannot be trusted. All were found by review or by test during the vision
-work.
+work and the residency work.
 
 - Residency is published only after its copies are proven: `cache_regrow` and the K/V shrink
   site publish after their syncs (kv.cpp); a wait for the adaptive copies that fails marks the
@@ -115,11 +120,25 @@ work.
 - A tier slot's capacity is checked at every placement (`slot_capacity`, peer_experts.cpp); slots
   are sized per layer.
 - A pending tier event that fails publishes nothing (`apply_pending`, `issue_pending`).
+- The preservation of experts on the tiers is one walk with a CPU test
+  (serve/expert_residency.hpp, tests/program/expert_residency_test.cpp): tier order, leftovers,
+  the bounded wait for a failing tier's copies, and no forgotten copy outside a caller's
+  quiet point.
+- **Evidence** (the zero-RAM exclusive configuration, against the build before these):
+  greedy identity (tools/greedy_identity.py, every token, the tiers placed alike); image
+  embeddings byte-identical; 16 churn rounds (deep prompt, image, text) all answered right; three
+  fault injections - a publish failing at a prompt loan, a K/V landing failing after one copy was
+  queued, a table sync failing mid-reply - each a clean refusal or a fatal exit with no token
+  served after it, then a fresh engine. Decode windows unchanged on the deterministic fixture.
+- **Open:** the walk's failure drain has a deadline that was never reached in validation; the
+  batch turn's K/V work runs before the engine's busy mark, so a hang there is bounded only by
+  the server (older than this change).
 - **Upstream:** candidates, each a small adaptation to upstream's layout. The publish is the
   first to propose: upstream's `res_upload` returns nothing, so none of its call sites can see
   a failed copy, and its verifier sync is a warning. It needs the fatal channel with it
-  (patch 8), which upstream lacks on both sides. The pending-event item sits on paths that the
-  zero-RAM configuration does not reach: code-verified only.
+  (patch 8), which upstream lacks on both sides. The walk depends on patches 1 and 3. The
+  pending-event item sits on paths that the zero-RAM configuration does not reach:
+  code-verified only.
 
 ## 8. Wrapper: fatal channel and batch readers
 
@@ -161,3 +180,8 @@ error; corrected locally in 79c071e42. Candidate; not re-verified on current ups
   (Fix 5); reservation ordering (Fix 1) was partly refuted by a control experiment.
 - The rest of the local history (about 2,700 commits by hash) is not classified here, nor are the
   eight flags upstream has that this fork lacks.
+- The verifier's table sync advances its shadow of the device before the copy is proven (upstream
+  code, decode/verify/expert_plan.cpp): a failed upload is never retried. Not changed here; the
+  publish (patch 7) ends the engine on the failure instead. Candidate.
+- Not audited: a restarted engine's automatic RAM budget follows the memory free at that moment, and one
+  greedy probe's reply changed with it across restarts, on the build before these as on the new one.

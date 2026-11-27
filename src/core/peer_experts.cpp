@@ -281,6 +281,21 @@ bool PeerExperts::read_wait(std::string& err) {
     return ck(cudaStreamSynchronize(refill_), "reading experts", err);
 }
 
+int PeerExperts::drain_failed(std::string& err) {
+    constexpr double kDrainSeconds = 10.0;   // the copies of one landing take a fraction of this
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                              std::chrono::duration<double>(kDrainSeconds));
+    On on(device_);
+    for (;;) {
+        const cudaError_t e = cudaStreamQuery(refill_);
+        if (e == cudaSuccess) return 1;
+        if (e != cudaErrorNotReady) { ck(e, "reading experts", err); return -1; }
+        if (std::chrono::steady_clock::now() >= deadline) return 0;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
 bool PeerExperts::read_until(int64_t m, std::string& err) {
     if (m < 0 || m + (int64_t) marks_.size() <= marks_made_) return read_wait(err);   // no mark, or its event was taken again
     On on(device_);

@@ -100,6 +100,10 @@ public:
     /// The copies queued from now on start after `ev` (an event of any card).
     void copies_after(cudaEvent_t ev);
     bool read_wait(std::string& err);
+    /// After a landing failed: waits for the copies it queued, for a bounded time - nothing may take what they
+    /// read before they are done, and the wait must not hold the failure back.  1: done; 0: still running at the
+    /// deadline (nothing they read may be touched); -1: the wait failed (err set).
+    int drain_failed(std::string& err);
     /// A mark behind the pieces queued so far; `read_until` waits until they landed.
     int64_t mark_in();
     bool read_until(int64_t mark, std::string& err);

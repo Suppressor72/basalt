@@ -109,6 +109,17 @@ bool QfnRuntime::copies_proven(cudaError_t err, const char* where) {
     return false;
 }
 
+// The engine's tiers for a preservation (expert_residency.hpp), in tier order: the primary peer, then each further
+// one.  A tier with no bandwidth of its own in the table ranks with the first.
+std::vector<EngineTier> QfnRuntime::landing_tiers(basalt::core::ExpertCache& main) {
+    auto gbps = [&](size_t k) { return o.peer_gbps.empty() ? 0.0 : o.peer_gbps[k < o.peer_gbps.size() ? k : 0]; };
+    std::vector<EngineTier> tiers;
+    tiers.push_back({peer, main, host_res.data(), g.n_expert, gbps(0)});
+    for (size_t q = 0; q < xpeers.size(); ++q)
+        tiers.push_back({*xpeers[q], main, host_res.data(), g.n_expert, gbps(q + 1)});
+    return tiers;
+}
+
 // the peer tiers take the next most-routed CPU misses: each passes over what the primary (r0) or another tier
 // holds or takes in this round; with one tier r0 is its whole view
 // exclusive zero-RAM sourcing: the first tier holding (layer, expert), or -1. The peer is 0, the

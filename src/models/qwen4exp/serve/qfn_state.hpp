@@ -8,6 +8,7 @@
 #include "../../../program/cli/tokens.hpp"
 #include "loans.hpp"
 #include "loan_moves.hpp"
+#include "expert_residency.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
@@ -147,6 +148,28 @@ void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_
 
 class QfnRequest;
 
+/// One of the engine's tiers at a preservation's seam (expert_residency.hpp): its landing copies from the live slots of
+/// `main`, as `host_res` places them.
+struct EngineTier {
+    basalt::core::PeerExperts& pe;
+    basalt::core::ExpertCache& main;
+    const int32_t* host_res;
+    int64_t n_expert;
+    double link_gbps;
+    bool awake() const { return pe.valid() && !pe.asleep(); }
+    bool land(const std::vector<int32_t>& experts, std::vector<int32_t>& landed, std::string& err) const {
+        return pe.exclusive_land_from_main(experts, host_res, n_expert, main, landed, err);
+    }
+    int drain(std::string& err) const { return pe.drain_failed(err); }
+    // every expert still wanted has to fit what a forgotten slot frees
+    int64_t forget_copies(const std::vector<int32_t>& protect, const std::vector<int32_t>& want, int64_t needed) const {
+        uint64_t max_blob = 0;
+        for (const int32_t x : want)
+            max_blob = std::max(max_blob, (uint64_t) basalt::kernels::cpu::expert_layout().blob_bytes(x / n_expert));
+        return pe.reclaim_duplicates(host_res, needed, &protect, max_blob);
+    }
+};
+
 // Flash-Next's serving state over the shared one.
 class QfnRuntime final : public Runtime, private Context {
 public:
@@ -260,6 +283,8 @@ private:
     // -1 when no tier holds it. Decode never needs this (dispatch reads tiers directly); it is for the
     // refill/swap sites that used the host copy.
     int tier_of(int64_t layer, int64_t expert) const;
+    // the engine's tiers for a preservation (expert_residency.hpp), in tier order
+    std::vector<EngineTier> landing_tiers(basalt::core::ExpertCache& main);
     // D2D: copy (layer, expert) from its owning tier's slot straight into a main-card slot, bypassing
     // host memory entirely. Returns false when no tier holds it (caller falls back to the host blob).
     bool fill_from_tier(int32_t slot, int64_t layer, int64_t expert, cudaStream_t stream);

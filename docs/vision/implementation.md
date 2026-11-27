@@ -13,7 +13,9 @@ zero-RAM exclusive configuration with NO expert file-fallback traffic on the vis
 1. **Preserve-before-lend** (`src/models/qwen4exp/serve/vision.cpp`): before the encoder
    borrows tail expert-cache slots, every displaced expert without a tier copy or RAM
    home lands D2D on a tier (`PeerExperts::exclusive_land_from_main`, fastest tier
-   first). An enqueue failure drains the tier and refuses; capacity exhaustion refuses
+   first) through the preservation walk the elastic KV and the prompt loans share
+   (`preserve_on_tiers`, `src/models/qwen4exp/serve/expert_residency.hpp`). An enqueue
+   failure drains the tier and refuses; capacity exhaustion refuses
    (an image never accepts the mmap restore a prompt loan tolerates - measured basis:
    the as-is path spent 1,860 ms of refill and 1.13 GiB of file reads per image).
 2. **Fatal channel**: `Runtime::fatal` (atomic) + `Flow::fatal`; vision prints
@@ -56,6 +58,7 @@ zero-RAM exclusive configuration with NO expert file-fallback traffic on the vis
 | vision embeddings vs baseline | - | bit-identical (2.62 M floats, diff 0) |
 | text benchmarks (ABBA vs frozen baseline) | - | no regression (candidate >= control; decode window 7.3-7.9 ms conv, 12.3-12.7 ms struct at 550 W) |
 | churn soak | spares drain terminally | 33/33 OK, 54 reclaims, greedy identity held |
+| after the walk was shared with the K/V and prompt loans, and every residency publish checked | - | greedy identity vs the build before; embeddings identical; 16/16 churn rounds; 3 fault injections clean |
 
 Validation history: admission matrix (D4: max-geometry k=685 << batch clamp 1216);
 two injection batteries (every copy/sync/attach/encode seam, fatal/restart integration

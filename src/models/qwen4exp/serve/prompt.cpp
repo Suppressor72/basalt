@@ -251,30 +251,13 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                         lend_out.push_back((int32_t) i);
                 }
             if (!lend_out.empty()) {
-                const size_t nt = 1 + runtime_.xpeers.size();
-                auto tier = [&](size_t k) -> basalt::core::PeerExperts& { return k == 0 ? runtime_.peer : *runtime_.xpeers[k - 1]; };
-                std::vector<size_t> order(nt);
-                for (size_t k = 0; k < nt; ++k) order[k] = k;
-                if (nt > 1)
-                    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-                        const size_t na = a < runtime_.o.peer_gbps.size() ? a : 0, nb = b < runtime_.o.peer_gbps.size() ? b : 0;
-                        return runtime_.o.peer_gbps[na] > runtime_.o.peer_gbps[nb];
-                    });
-                for (size_t oi = 0; oi < nt && !lend_out.empty(); ++oi) {
-                    basalt::core::PeerExperts& pe = tier(order[oi]);
-                    if (!pe.valid() || pe.asleep()) continue;
-                    // no D6 reclamation here: this landing runs beside decoding slots whose tier reads may
-                    // still be streaming; reclaiming a slot an in-flight read holds corrupts a main-card
-                    // expert. Reclaim only at the encoder's device-synced quiet (vision.cpp).
-                    {
-                        std::vector<int32_t> landed;
-                        if (!pe.exclusive_land_from_main(lend_out, runtime_.host_res.data(), runtime_.g.n_expert,
-                                                         *p.cache, landed, e))
-                            { e = "prompt loan: " + e; return false; }
-                        for (const int32_t x : landed)
-                            lend_out.erase(std::remove(lend_out.begin(), lend_out.end(), x), lend_out.end());
-                    }
-                }
+                // no forgetting of copies here: this landing runs beside decoding slots whose tier reads may still
+                // be streaming; a slot a tier forgets may be one an in-flight read holds (mixed bytes land in a
+                // main-card slot and get published as an expert).  Only the encoder forgets copies, at its
+                // device-synced quiet (vision.cpp).
+                std::vector<EngineTier> tiers = runtime_.landing_tiers(*p.cache);
+                if (preserve_on_tiers(tiers, lend_out, nullptr, runtime_.fatal, "a prompt loan", e) != Preserve::done)
+                    { e = "prompt loan: " + e; return false; }
                 if (!lend_out.empty()) {
                     // preservation check: an expert with no tier landing and no RAM home falls to the
                     // mmap when its slot becomes a prompt buffer. The file always holds the weights, so

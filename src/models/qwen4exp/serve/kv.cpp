@@ -491,39 +491,16 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
         // (multi_gpu boots disable move_routed_below entirely, but this must not depend on config.)
         if (peer.valid() && peer.exclusive() && mrb == 0) {
             const int64_t first_live = xcache.slots_after_shrink(keep);
-            std::vector<int32_t> displaced;
+            std::vector<int32_t> displaced;   // every expert whose slot the shrink takes
             for (size_t i = 0; i < host_res.size(); ++i)
                 if (host_res[i] >= first_live) displaced.push_back((int32_t) i);
-            const size_t nt = 1 + xpeers.size();
-            auto tier = [&](size_t i) -> basalt::core::PeerExperts& { return i == 0 ? peer : *xpeers[i - 1]; };
-            std::vector<size_t> order(nt);
-            for (size_t t = 0; t < nt; ++t) order[t] = t;
-            if (nt > 1)
-                std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-                    const size_t na = a < o.peer_gbps.size() ? a : 0, nb = b < o.peer_gbps.size() ? b : 0;
-                    return o.peer_gbps[na] > o.peer_gbps[nb];
-                });
-            int64_t landed_all = 0;
-            for (size_t oi = 0; oi < nt; ++oi) {
-                basalt::core::PeerExperts& pe = tier(order[oi]);
-                if (!pe.valid() || pe.asleep()) continue;
-                // no D6 reclamation here: this landing can run beside a decoding slot whose tier reads are
-                // still streaming, and a reclaimed slot is one an in-flight read may hold (mixed bytes land
-                // in a main-card slot and get published as an expert). Reclaim only at the encoder's
-                // device-synced quiet (vision.cpp); exhaustion here keeps the documented fallback.
-                std::vector<int32_t> landed;
-                if (!pe.exclusive_land_from_main(displaced, host_res.data(), g.n_expert, xcache, landed, e))
-                    { e = "elastic KV: " + e; return false; }
-                if (!landed.empty()) {
-                    landed_all += (int64_t) landed.size();
-                    // published resident on the tier: the main card no longer needs it, and decode
-                    // can dispatch there the moment the residency tables upload
-                    for (const int32_t i : landed) displaced.erase(std::remove(displaced.begin(), displaced.end(), i), displaced.end());
-                    basalt::log::info("basalt serve", "elastic KV: tier landed %zu displaced experts D2D from the main card "
-                                     "(%zu left after this tier)", landed.size(), displaced.size());
-                }
-            }
-            (void) landed_all;
+            // no forgetting of copies here: this landing can run beside a decoding slot whose tier reads are
+            // still streaming, and a slot a tier forgets may be one an in-flight read holds (mixed bytes land
+            // in a main-card slot and get published as an expert).  What no tier has a spare for falls to the
+            // file.
+            std::vector<EngineTier> tiers = landing_tiers(xcache);
+            if (preserve_on_tiers(tiers, displaced, nullptr, fatal, "elastic KV", e) != Preserve::done)
+                { e = "elastic KV: " + e; return false; }
         }
         bool shrunk = xcache.shrink(keep, e);
         const int64_t live = xcache.slots();   // a partial shrink still moved the live boundary

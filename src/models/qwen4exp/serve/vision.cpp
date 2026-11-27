@@ -218,10 +218,11 @@ void QfnRuntime::enc_command(const std::string& cmd) {
                      (long long) kv_given, (long long) k);
     const int32_t first = (int32_t) (p.cache->slots() - k);
     // preserve the experts the arena takes, BEFORE the loan clears their residency: the slots become the
-    // encoder's workspace, so each expert needs a copy that survives the encode - the same zero-RAM tier
-    // landing the prompt loan uses, fastest tier first. Already-tier-held and RAM-home experts skip. An
-    // enqueue failure drains the tier before the refusal (copies may still be reading the main-card
-    // slots); landings earlier tiers committed stay (duplicates, harmless). Unlike a prompt loan's
+    // encoder's workspace, so each expert needs a copy that survives the encode - the preservation walk the
+    // elastic KV and a prompt loan use too (expert_residency.hpp), fastest tier first. Only here does a tier
+    // whose spares are out forget copies (the device is synced, no slot decodes). Already-tier-held and RAM-home
+    // experts skip. A copy failure drains the tier before the refusal (copies may still be reading the
+    // main-card slots); landings earlier tiers committed stay (duplicates, harmless). Unlike a prompt loan's
     // warn-and-mmap, an image whose preservation runs out REFUSES: images are rare, and the mmap refill
     // it would accept stalls text service behind a multi-GiB restore. Boots without exclusive tiers keep
     // the RAM-complement restore instead (their floor is real, so nothing falls to the file).
@@ -242,43 +243,17 @@ void QfnRuntime::enc_command(const std::string& cmd) {
                 const size_t i = (size_t) (l * g.n_expert + ex);
                 if (host_res[i] >= first) region.push_back((int32_t) i);
             }
-        const size_t nt = 1 + xpeers.size();
-        auto tier = [&](size_t j) -> basalt::core::PeerExperts& { return j == 0 ? peer : *xpeers[j - 1]; };
-        std::vector<size_t> order(nt);
-        for (size_t j = 0; j < nt; ++j) order[j] = j;
-        if (nt > 1)
-            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-                const size_t na = a < o.peer_gbps.size() ? a : 0, nb = b < o.peer_gbps.size() ? b : 0;
-                return o.peer_gbps[na] > o.peer_gbps[nb];
-            });
-        for (size_t oi = 0; oi < nt && !lend_out.empty(); ++oi) {
-            basalt::core::PeerExperts& pe = tier(order[oi]);
-            if (!pe.valid() || pe.asleep()) continue;
-            for (int attempt = 0; attempt < 2 && !lend_out.empty(); ++attempt) {
-                if (attempt == 1) {
-                    uint64_t max_blob = 0;
-                    for (const int32_t x : lend_out)
-                        max_blob = std::max<uint64_t>(max_blob,
-                            basalt::kernels::cpu::expert_layout().blob_bytes(x / g.n_expert));
-                    if (pe.reclaim_duplicates(host_res.data(), (int64_t) lend_out.size(), &region, max_blob) == 0)
-                        break;   // D6: no fitting duplicates to forget - the next tier gets its chance
-                }
-                std::vector<int32_t> landed;
-                if (!pe.exclusive_land_from_main(lend_out, host_res.data(), g.n_expert, *p.cache, landed, e)) {
-                    // nothing was cleared yet, so the cache is intact and the refusal is clean - but the copies
-                    // already queued may still be in flight, and the encode that followed would race them
-                    std::string de;
-                    if (!pe.read_wait(de))
-                        { reply_fatal("preserving the experts the image displaces failed and the tier would not drain: " +
-                                      e + " / " + de); return; }
-                    basalt::log::error("basalt serve", "image encoder: refused, preserving the experts the image "
-                                       "displaces failed: %s", e.c_str());
-                    reply_err("preserving the experts the image displaces failed: " + e, true);
-                    return;
-                }
-                for (const int32_t x : landed)
-                    lend_out.erase(std::remove(lend_out.begin(), lend_out.end(), x), lend_out.end());
-            }
+        // `failed`: the walk waited for the failing tier's copies and nothing was cleared, so the cache is intact
+        // and the refusal is clean; `stuck`: a tier's copies never finished, and the engine ends
+        std::vector<EngineTier> tiers = landing_tiers(*p.cache);
+        const Preserve kept = preserve_on_tiers(tiers, lend_out, &region, fatal, "the image", e);
+        if (kept == Preserve::stuck)
+            { reply_fatal("preserving the experts the image displaces failed and the tier would not drain: " + e, true); return; }
+        if (kept == Preserve::failed) {
+            basalt::log::error("basalt serve", "image encoder: refused, preserving the experts the image "
+                               "displaces failed: %s", e.c_str());
+            reply_err("preserving the experts the image displaces failed: " + e, true);
+            return;
         }
         if (wanted > 0)
             basalt::log::info("basalt serve", "image preserve: %lld of %lld displaced experts landed on tiers in %.0f ms",
