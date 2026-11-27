@@ -399,13 +399,22 @@ private:
     bool gpu_sync_ok();
     bool checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool defer = false,
                        ConvCheckpoint::Source source = ConvCheckpoint::kPeriodic);
-    bool res_upload();
+    /// Puts the residency table on every device that keeps one.  False: a device's copy did not land - logged, and
+    /// the engine is marked fatal for it; the caller adds its own reason and stops.
+    bool res_publish();
+    /// The verifier's own tables did not take the residency (`why`): no window may run on them - the engine is
+    /// marked fatal for it.
+    void tables_untrusted(const std::string& why);
     bool adapt_peers(const std::vector<int32_t>& r0, std::string& perr);
-    void apply_pending(bool wait, bool exchanges = true);
+    /// False: a residency did not publish, or a wait for its copies failed (the engine is marked fatal for it).
+    bool apply_pending(bool wait, bool exchanges = true);
+    /// A wait for the adaptive copies.  False: it failed (logged, and the engine is marked fatal for it).
+    bool copies_proven(cudaError_t err, const char* where);
     void rank_swaps(std::vector<Swap>& swaps, bool across);
     void rank_once(std::vector<Swap>& swaps, size_t room);
     bool adapt();
-    void xq_settle();
+    /// False: the residency did not publish (the engine ends on it).
+    bool xq_settle();
     bool xq_round(std::vector<Swap>* ranked = nullptr);
     bool xq_advance(bool wait);
     bool xq_drain();

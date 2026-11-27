@@ -69,17 +69,44 @@ bool resident_spare_swaps(basalt::core::FileExpertSource& src, const std::vector
 }
 
 // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own.
-// False when any copy of the table failed to land: the caller must not serve on tables it cannot prove
-// were published (cudaError_t: success is 0).
-bool QfnRuntime::res_upload() {
-    bool ok = true;
-    if (d_res != nullptr)
-        ok = res_put(d_res) == cudaSuccess;
+// (The verifier's device-planned tables have a sync of their own, before each window.)
+// Puts the table on every device that keeps one.  False: a device's copy did not land, so its table cannot be
+// trusted against the host's - logged, and the engine is marked fatal for it; the caller adds its own reason and
+// stops.  A device that keeps no table has nothing to publish, and the first copy that fails ends the walk
+// (cudaError_t: success is 0).
+bool QfnRuntime::res_publish() {
+    auto put = [&](int32_t* dst, const std::string& where) {
+        if (dst == nullptr) return true;
+        const cudaError_t e = res_put(dst);
+        if (e == cudaSuccess) return true;
+        basalt::log::error("basalt serve", "publishing the residency table failed on %s (%s): the device tables "
+                         "cannot be trusted to serve on", where.c_str(), cudaGetErrorString(e));
+        fatal = true;
+        return false;
+    };
+    if (d_res != nullptr && !put(d_res, "the main card")) return false;
     for (auto& st : stages) {
         const basalt::core::OnDevice on(st->dev);
-        ok = (res_put(st->d_res) == cudaSuccess) && ok;
+        if (!put(st->d_res, "CUDA" + std::to_string(st->dev))) return false;
     }
-    return ok;
+    return true;
+}
+
+// The verifier's own tables did not take the residency, as `why` says.  Their shadow of the device moved on with
+// the change, so the next window would not upload it again: the engine is marked fatal.
+void QfnRuntime::tables_untrusted(const std::string& why) {
+    basalt::log::error("basalt serve", "%s: the device tables cannot be trusted to serve on", why.c_str());
+    fatal = true;
+}
+
+// A wait for the adaptive copies.  False: it failed, so nothing it would have proven is - logged, and the engine is
+// marked fatal (the residency that depended on the copies is never published).
+bool QfnRuntime::copies_proven(cudaError_t err, const char* where) {
+    if (err == cudaSuccess) return true;
+    basalt::log::error("basalt serve", "waiting for the adaptive copies on %s failed (%s): the device tables cannot be "
+                     "trusted to serve on", where, cudaGetErrorString(err));
+    fatal = true;
+    return false;
 }
 
 // the peer tiers take the next most-routed CPU misses: each passes over what the primary (r0) or another tier
@@ -137,7 +164,7 @@ bool QfnRuntime::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) 
     return true;
 }
 
-void QfnRuntime::apply_pending(bool wait, bool exchanges) {
+bool QfnRuntime::apply_pending(bool wait, bool exchanges) {
     if (peer.valid()) {
         if (!wait) peer.apply_pending(wait);
         else if (peer_landing) { peer.apply_pending(true); peer_landing = false; }
@@ -150,13 +177,18 @@ void QfnRuntime::apply_pending(bool wait, bool exchanges) {
         else if (xlanding[q]) { x.apply_pending(true); xlanding[q] = 0; }
         else if (x.has_pending()) { x.issue_pending(true); xlanding[q] = 1; }
     }
-    if (pending.empty()) return;
-    if (wait) cudaEventSynchronize(adapt_ev);
-    else if (cudaEventQuery(adapt_ev) != cudaSuccess) return;
+    if (pending.empty()) return true;
+    // the incoming experts are resident once their copies are proven complete: a wait that fails proves nothing
+    if (wait) {
+        if (!copies_proven(cudaEventSynchronize(adapt_ev), "the main card")) return false;
+    } else if (cudaEventQuery(adapt_ev) != cudaSuccess)
+        return true;
     for (auto& st : stages)
         if (st->adapt_live) {
-            if (wait) cudaEventSynchronize(st->adapt_ev);
-            else if (cudaEventQuery(st->adapt_ev) != cudaSuccess) return;
+            if (wait) {
+                if (!copies_proven(cudaEventSynchronize(st->adapt_ev), "a stage")) return false;
+            } else if (cudaEventQuery(st->adapt_ev) != cudaSuccess)
+                return true;
         }
     for (auto& st : stages) st->adapt_live = false;
     if (exchanges) src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
@@ -167,7 +199,7 @@ void QfnRuntime::apply_pending(bool wait, bool exchanges) {
     for (const auto& [l, e] : pending_spare) src.spare_release(l, e);
     pending_spare.clear();
     pending.clear();
-    res_upload();
+    if (!res_publish()) return false;   // the engine ends on it: nothing more is queued on a device that cannot be trusted
     // a promoted expert is CUDA0's now: its peer slot takes the expert CUDA0 gave up (in RAM since the commit)
     for (const auto& p : promoted) {
         std::string perr;
@@ -175,6 +207,7 @@ void QfnRuntime::apply_pending(bool wait, bool exchanges) {
             basalt::log::warn("basalt serve", "%s", perr.c_str());
     }
     promoted.clear();
+    return true;
 }
 
 void QfnRuntime::rank_swaps(std::vector<Swap>& swaps, bool across) {
@@ -363,18 +396,20 @@ bool QfnRuntime::adapt() {
     return true;
 }
 
-void QfnRuntime::xq_settle() {
-    if (!xq_unsettled) return;
-    cudaEventSynchronize(adapt_ev);
+bool QfnRuntime::xq_settle() {
+    if (!xq_unsettled) return true;
+    // the copies must be proven complete before the RAM that backs them is released and the residency publishes
+    if (!copies_proven(cudaEventSynchronize(adapt_ev), "the main card")) return false;
     for (const auto& [l, e] : xq_released) srcp->release(l, e);
     xq_released.clear();
-    res_upload();
+    if (!res_publish()) return false;   // the engine ends on it
     xq_unsettled = false;
+    return true;
 }
 
 // `ranked`: the round's ranking already made (rank_swaps reads nothing xq_settle changes)
 bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
-    xq_settle();
+    if (!xq_settle()) return false;   // the engine ends on it
     auto tier_of = [&](int8_t i) -> basalt::core::PeerExperts& { return i == 0 ? peer : *xpeers[(size_t) (i - 1)]; };
     std::vector<Swap> swaps;
     if (ranked != nullptr) swaps.swap(*ranked);
@@ -487,9 +522,12 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
 // `wait`: step (3) waits for the copies even with the landed words (the batch windows, a drain)
 bool QfnRuntime::xq_advance(bool wait) {
     if (xq_stage == 0) return true;
-    if (xq_stage == 2) ver.flush_post_launch();
+    if (xq_stage == 2) {
+        ver.flush_post_launch();   // the deferred copies: one that failed marked the runtime untrusted
+        if (untrusted()) return false;
+    }
     const bool nowait = xq_stage == 2 && xq_words && !wait;
-    if (!nowait) cudaEventSynchronize(adapt_ev);
+    if (!nowait && !copies_proven(cudaEventSynchronize(adapt_ev), "the main card")) return false;
     auto tier_of = [&](int8_t i) -> basalt::core::PeerExperts& { return i == 0 ? peer : *xpeers[(size_t) (i - 1)]; };
     if (xq_stage == 1) {
         for (const XSwap& x : xq) {
@@ -500,11 +538,17 @@ bool QfnRuntime::xq_advance(bool wait) {
             }
             host_res[(size_t) x.lout * g.n_expert + x.out] = basalt::core::kNotResident;
         }
-        {   // the residency uploads go ahead of the incoming copies in the copy queue
+        {   // the residency uploads go ahead of the incoming copies in the copy queue: when a table fails to take the
+            // evictions the copies are never queued, so the slots still hold the experts the tables name
             std::string perr;
-            if (!ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
-            res_upload();
-            ver.dm_fence(adapt_stream);
+            if (!ver.dm_presync(perr)) { tables_untrusted(perr); return false; }
+            if (!res_publish()) return false;
+            // the copies queued below overwrite the slots: they start once everything on the window stream so far
+            // has run (a window launched earlier still plans on the evicted experts being in them)
+            if (!ver.dm_fence(adapt_stream)) {
+                tables_untrusted("the adaptive copies could not be fenced behind the windows in flight");
+                return false;
+            }
         }
         bool deferred = false, p2p = false;
         for (const XSwap& x : xq) {   // stream order keeps each behind its slot's eviction copy
@@ -570,8 +614,10 @@ bool QfnRuntime::xq_advance(bool wait) {
             // waits for that thread to serve its rings: such a round's copies are queued here, before the window
             if (std::all_of(xq.begin(), xq.end(), [&](const XSwap& x) { return x.p2p || srcp->pinned(x.layer, x.in); }))
                 ver.set_post_launch(std::move(copies));
-            else
+            else {
                 copies();
+                if (untrusted()) return false;   // a copy failed: its expert is never published
+            }
         } else {
             cudaEventRecord(adapt_ev, adapt_stream);
         }
@@ -581,7 +627,7 @@ bool QfnRuntime::xq_advance(bool wait) {
     // with the landed words the incoming experts are resident from the next window on while their copies land:
     // its gate/up launches wait for them, and what needs them done waits in xq_settle
     if (nowait && std::any_of(xq.begin(), xq.end(), [](const XSwap& x) { return x.p2p; }))
-        cudaEventSynchronize(p2p_ev);   // a promotion's peer slot is refilled below
+        if (!copies_proven(cudaEventSynchronize(p2p_ev), "a peer")) return false;   // a promotion's peer slot is refilled below
     for (size_t xi = 0; xi < xq.size(); ++xi) {
         const XSwap& x = xq[xi];
         if (xi < xq_failed.size() && xq_failed[xi]) continue;   // its copy never landed: publishing it would serve stale bytes
@@ -597,8 +643,8 @@ bool QfnRuntime::xq_advance(bool wait) {
             return false;
         }
         xq_unsettled = true;
-    } else {
-        res_upload();
+    } else if (!res_publish()) {
+        return false;   // the engine ends on it
     }
     for (const XSwap& x : xq) {   // a promoted expert's tier slot takes the one CUDA0 gave up, from any layer
         if (!x.promo) continue;
@@ -616,8 +662,7 @@ bool QfnRuntime::xq_advance(bool wait) {
 bool QfnRuntime::xq_drain() {
     while (xq_stage != 0)
         if (!xq_advance(true)) return false;
-    xq_settle();
-    return true;
+    return xq_settle();
 }
 
 int QfnRuntime::init_tiers() {

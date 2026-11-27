@@ -25,7 +25,7 @@ submitting, not yet submitted) · **fork-only** (not meant for upstream as it st
 | 4 | Zero-RAM expert operation | automatic with 1-3 | fork-only by design |
 | 5 | Fast-pair prompt split beside a slow tier | automatic | candidate, unmeasured |
 | 6 | Tier-backed vision | `--vision dynamic` (upstream's flag) with 1-4 | slice merged (PR #576) |
-| 7 | Engine correctness fixes | always on | candidates |
+| 7 | Engine correctness fixes | always on | candidates (the publish, first) |
 | 8 | Wrapper: fatal channel, batch readers | automatic | slice merged (PR #576) |
 | 9 | Wrapper: a K/V room refusal is retryable | automatic | candidate (upstream #148) |
 | 10 | Backports | - | already upstream |
@@ -100,19 +100,26 @@ The four engine flags this fork adds (`--peer-device`, `--peer-cold-tail`, `--pe
   reclamation depend on patches 1 and 3: fork-only as they stand.
 
 ## 7. Engine correctness fixes
-
 These change no policy; each closes a path that could serve stale bytes as an expert or keep
 serving on a cache that cannot be trusted. All were found by review or by test during the vision
 work.
 
-- Residency is published only after its copies are proven: `cache_regrow`, the K/V shrink site,
-  and a checked `res_upload` (kv.cpp, tiers.cpp).
+- Residency is published only after its copies are proven: `cache_regrow` and the K/V shrink
+  site publish after their syncs (kv.cpp); a wait for the adaptive copies that fails marks the
+  engine fatal before anything it would have proved is published (`copies_proven`).
+- A residency table copy that fails ends the engine: `res_publish` logs and marks the runtime
+  fatal at every publish, and each window's entry refuses a fatal runtime (`untrusted`,
+  state.hpp). The verifier's own tables the same (`tables_untrusted`): their sync advances its
+  shadow before the copy is proven, so a failed one would never be uploaded again.
 - A failed adaptive-swap copy is never published (`xq_failed`, tiers.cpp).
 - A tier slot's capacity is checked at every placement (`slot_capacity`, peer_experts.cpp); slots
   are sized per layer.
 - A pending tier event that fails publishes nothing (`apply_pending`, `issue_pending`).
-- **Upstream:** candidates, each a small adaptation to upstream's layout. The last one sits on
-  paths that the zero-RAM configuration does not reach: code-verified only.
+- **Upstream:** candidates, each a small adaptation to upstream's layout. The publish is the
+  first to propose: upstream's `res_upload` returns nothing, so none of its call sites can see
+  a failed copy, and its verifier sync is a warning. It needs the fatal channel with it
+  (patch 8), which upstream lacks on both sides. The pending-event item sits on paths that the
+  zero-RAM configuration does not reach: code-verified only.
 
 ## 8. Wrapper: fatal channel and batch readers
 

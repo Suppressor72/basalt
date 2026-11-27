@@ -125,7 +125,8 @@ bool QfnRequest::refill(std::string& e) {
         for (PfPart& p : runtime_.pf_parts)
             if (!p.lent.empty() && !refill_one(p, e)) return false;
     }
-    if (n_parts > 0) runtime_.res_upload();
+    // the device tables must say the slots hold their experts again before a window reads (ends the engine if not)
+    if (n_parts > 0 && !runtime_.res_publish()) { e = "publishing the refilled slots' residency failed"; return false; }
     ov_copied = false;
     return true;
 }
@@ -300,7 +301,9 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             }
         p.lent_chunk = want;
     }
-    if (any) runtime_.res_upload();
+    // the lent slots hold the prompt path's buffers from here: a device table that still names their experts
+    // would hand a window beside this read the buffers as weights (ends the engine if the copy did not land)
+    if (any && !runtime_.res_publish()) { e = "publishing the lent slots' residency failed"; return false; }
     return true;
 }
 

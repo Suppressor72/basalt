@@ -31,6 +31,7 @@ uint64_t QfnRuntime::row_hash(int t) {
 // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
 // so it keeps the conversation it holds
 bool QfnRuntime::batch_step() {
+    if (untrusted()) return false;   // marked untrusted: no window runs on it
     constexpr int MR = basalt::kernels::kVerifyMaxT;
     const int MB = std::min(MR, ver.max_t());   // the row budget is this verifier capacity; MR only sizes the arrays
     int S = 0, R = 0;
@@ -186,7 +187,7 @@ bool QfnRuntime::batch_step() {
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
-    if (!ov_active) apply_pending(false);
+    if (!ov_active && !apply_pending(false)) return false;   // a residency that did not publish
     if (batch_adapt && !ov_active) {
         // the tier follows what all the slots' rows route: a round every --adapt-every windows.  Its steps
         // are taken once their copies are done; the copies out of the RAM tier (which may read the experts
@@ -216,7 +217,8 @@ bool QfnRuntime::batch_step() {
             }
         }
         std::string perr;
-        if (ok && acted && !ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
+        // the round's swaps may have moved experts on the tiers too: the tables must take them before a window
+        if (ok && acted && !ver.dm_presync(perr)) { tables_untrusted(perr); ok = false; }
         if (!ok) { std::printf("ERR an adaptive refill failed\n"); return false; }
         ba_ms += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
         if (ba_win % 2000 == 0 && ba_win > 0) {   // the swap rate and the hit rate over the last 2000 windows

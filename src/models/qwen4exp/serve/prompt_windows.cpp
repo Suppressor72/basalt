@@ -29,6 +29,7 @@ bool QfnRequest::read_windows(int64_t a, int64_t b, std::string& e) {
     } no_head_sampling(runtime_.ver);
     std::vector<int32_t> win((size_t) runtime_.S), outw((size_t) runtime_.S), nxt((size_t) runtime_.S);
     for (int64_t q = a; q < b;) {
+        if (runtime_.untrusted()) { e = "the runtime was marked untrusted: no window runs on it"; return false; }
         if (runtime_.halted()) { e = "cancelled"; return false; }
         const int T = (int) std::min<int64_t>(runtime_.S, b - q);
         for (int t = 0; t < T; ++t) {

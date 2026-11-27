@@ -139,6 +139,13 @@ inline void QfnRequest::fill_drafts(int T, bool from_sfx) {
 }
 
 inline int QfnRequest::before_window(int T, int64_t) {
+        // a residency that did not publish, a tier that would not drain: no window runs on a runtime marked untrusted.
+        // Checked at the entry, and again after whatever this function waits for
+        const auto no_window = [this] {
+            runtime_.err = "the runtime was marked untrusted: no window runs on it";
+            return 2;
+        };
+        if (runtime_.untrusted()) return no_window();
         runtime_.drive.d.layers = 0;
         runtime_.drive.d.experts = 0;
         runtime_.drive.d.failed = false;
@@ -149,6 +156,7 @@ inline int QfnRequest::before_window(int T, int64_t) {
         // applied beside the draft before it (apply_thr) when their copies are done; what that moved to the
         // peer lands one window later
         if (apply_thr.joinable()) apply_thr.join();
+        if (runtime_.untrusted()) return no_window();
         if (copy_live && copy_done) {   // the RAM copies are done: their bookkeeping, between windows
             basalt::core::decode_events().tag(1u << 3);
             runtime_.src.commit_exchanges();
@@ -157,7 +165,7 @@ inline int QfnRequest::before_window(int T, int64_t) {
         ++adapt_age;
         if (adapt_age >= 2 && !(applied_early && adapt_age == 2)) {
             if (!runtime_.pending.empty()) basalt::core::decode_events().tag(1u << 1);
-            runtime_.apply_pending(true);
+            if (!runtime_.apply_pending(true)) return no_window();
         }
         // the elastic KV: the next window's cells backed before it runs (between windows, rare)
         if (runtime_.kv_floor > 0 && p + T + 64 > basalt::core::session_kv_cells(*runtime_.rsp)) {
@@ -195,10 +203,14 @@ inline void QfnRequest::spawn_adapt(bool early) {
                     while (early && adapt_go.load(std::memory_order_acquire) == 0) spin();
                     if (early && adapt_go.load(std::memory_order_acquire) != 1) return;
                     const auto tb = Clock::now();
-                    adapt_ok = runtime_.xq_stage != 0 ? runtime_.xq_advance(false) : runtime_.xq_round(pre ? &ranked : nullptr);
+                    const bool stepped = runtime_.xq_stage != 0 ? runtime_.xq_advance(false) : runtime_.xq_round(pre ? &ranked : nullptr);
+                    // a failure that marked the runtime untrusted is not this reply's to report: the next window's entry
+                    // refuses the runtime, and a reply that is already complete still ends as one
+                    adapt_ok = stepped || runtime_.untrusted();
                     basalt::core::decode_events().stamp(6);
                     std::string perr;
-                    if (adapt_ok && !runtime_.ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
+                    // the round's swaps may have moved experts on the tiers too: the tables must take them before a window
+                    if (stepped && !runtime_.ver.dm_presync(perr)) runtime_.tables_untrusted(perr);
                     basalt::core::decode_events().stamp(7);
                     basalt::core::decode_gaps().hms[20] += ms_pre + ms(tb);
                 });
@@ -209,9 +221,9 @@ inline void QfnRequest::spawn_adapt(bool early) {
             adapt_thr.run([&] {
                 const auto ta = Clock::now();
                 adapt_ok = runtime_.adapt();
-                if (adapt_ok) {   // the evictions' residency, uploaded beside the draft
+                if (adapt_ok) {   // the evictions' residency, uploaded beside the draft: its slots take other experts right away
                     std::string perr;
-                    if (!runtime_.ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
+                    if (!runtime_.ver.dm_presync(perr)) runtime_.tables_untrusted(perr);
                 }
                 basalt::core::decode_gaps().hms[20] += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
             });
@@ -251,9 +263,9 @@ inline void QfnRequest::tier_after_commit() {
                 basalt::core::decode_events().tag(1u << 2);
                 apply_thr.run([&, boundary, copies] {
                     if (boundary) {
-                        runtime_.apply_pending(true, false);
+                        if (!runtime_.apply_pending(true, false)) return;   // the engine ends on it
                         std::string perr;
-                        if (!runtime_.ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
+                        if (!runtime_.ver.dm_presync(perr)) { runtime_.tables_untrusted(perr); return; }
                     }
                     if (copies) copy_done = !runtime_.src.exchanges_staged() || runtime_.src.copy_exchanges(8ull << 20);
                 });

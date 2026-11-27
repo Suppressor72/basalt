@@ -19,7 +19,7 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
         // running the slots' windows; the work that touches the draft layer or the output runs here, between
         // two windows, when the prompt path asks for it
         if (!runtime_.xq_drain()) { e = "an adaptive refill failed"; return false; }
-        runtime_.apply_pending(true);
+        if (!runtime_.apply_pending(true)) { e = "the residency did not publish"; return false; }
         struct Mail {
             std::mutex mu;
             std::condition_variable cv;

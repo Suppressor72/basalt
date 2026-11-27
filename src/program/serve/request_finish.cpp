@@ -66,8 +66,9 @@ Flow Request::complete() {
                 (long long) dc.offloaded, (long long) dc.peer_served, (long long) dc.staged_served,
                 (long long) dc.xpeer_served);
     std::fflush(stdout);
-    // no swap stays in flight between requests: the last round's copies land once the reply is out
-    if (!tiers_settle()) {
+    // no swap stays in flight between requests: the last round's copies land once the reply is out.  A drain that
+    // marked the runtime untrusted says nothing here: the reply is out, and no line of it is left for the next one
+    if (!tiers_settle() && !runtime_.untrusted()) {
         std::printf("ERR an adaptive refill failed\n");
         return Flow::error;
     }
@@ -92,6 +93,9 @@ Flow Request::complete() {
             runtime_.bs[(size_t) runtime_.admit_slot].cached = false;   // its sessions may be half written
             cont = false;
         }
+        // a runtime marked untrusted ends the engine: the admission is not recoverable, and no slot is promised to
+        // continue (whatever this request's one window's workers found)
+        if (runtime_.untrusted()) return Flow::error;
         if (cont) {
             if (runtime_.slot0_solo() && runtime_.admit_slot == 0) runtime_.live_ok = false;   // the batch windows move the state on
             slot_set_sampling(runtime_.admit_slot);   // the request's own sampling, row by row

@@ -23,8 +23,8 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     };
     // the runtime is untrusted after this: the server's pump terminates the process on the line, and the
     // engine exits without another command or batch window either way (Flow::fatal, exit code 2)
-    auto reply_fatal = [&](const std::string& m) {
-        basalt::log::error("basalt serve", "image encoder: fatal: %s", m.c_str());
+    auto reply_fatal = [&](const std::string& m, bool logged = false) {
+        if (!logged) basalt::log::error("basalt serve", "image encoder: fatal: %s", m.c_str());
         std::printf("ERR fatal: %s\n", m.c_str());
         std::fflush(stdout);
         fatal = true;
@@ -83,6 +83,7 @@ void QfnRuntime::enc_command(const std::string& cmd) {
             const auto tb = Clock::now();
             std::string be, quiet;
             borrowed = vram_command("VRAM " + std::to_string((long long) ((need + floor_b) >> 20) + 1), be, true, &quiet);
+            if (untrusted()) { reply_fatal("lending the expert cache's memory to the decode failed: " + be, true); return; }
             borrow_ms = std::chrono::duration<double, std::milli>(Clock::now() - tb).count();
             if (!borrowed) borrow_note = ", no NVDEC room: " + be;
             cudaMemGetInfo(&free_b, &total_b);
@@ -102,7 +103,11 @@ void QfnRuntime::enc_command(const std::string& cmd) {
             refill_ms = std::chrono::duration<double, std::milli>(Clock::now() - tr).count();
             borrow_note = ", " + std::to_string((long long) (need >> 20)) + " MiB lent to NVDEC (shrink " +
                           std::to_string((long long) borrow_ms) + " ms, refill " + std::to_string((long long) refill_ms) + " ms)";
-            if (!back) { reply_err("giving the expert cache its memory back failed: " + re); return; }
+            if (!back) {
+                if (untrusted()) { reply_fatal("giving the expert cache its memory back failed: " + re, true); return; }
+                reply_err("giving the expert cache its memory back failed: " + re);
+                return;
+            }
             if (!ok) { reply_err(verr); return; }
         } else {
             // the decode runs on its own thread while the decoding slots keep their windows (a minute of 4K takes
@@ -155,7 +160,7 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     std::string e;
     if (ba_job) { ba_thr.join(); ba_job = false; }
     if (!ver.wait_commit(e)) { reply_err(e); return; }
-    apply_pending(true);
+    if (!apply_pending(true)) { reply_fatal("the residency did not publish", true); return; }
     if (!xq_drain()) { reply_err("an adaptive swap failed"); return; }
     if (cudaDeviceSynchronize() != cudaSuccess) { reply_err(std::string("device: ") + cudaGetErrorString(cudaGetLastError())); return; }
     PfPart& p = pf_parts[0];
@@ -193,7 +198,7 @@ void QfnRuntime::enc_command(const std::string& cmd) {
             room = lendable();
             return k <= room;
         }, kv_given, e))
-        { reply_fatal("making room for the image failed: " + e); return; }   // a failed give-back leaves the cache half-regrown: untrusted
+        { reply_fatal("making room for the image failed: " + e, untrusted()); return; }   // a failed give-back leaves the cache half-regrown
     basalt::log::info("basalt serve", "image admission: %d tokens, arena %.2f GiB, k %lld of %lld cache slots, "
                      "first %lld, floor %lld, room %lld -> %lld (batch %d, %lld KV cells given back)",
                  tokens, (double) vis_enc.arena_bytes(tokens) / 1073741824.0, (long long) k,
@@ -296,8 +301,8 @@ void QfnRuntime::enc_command(const std::string& cmd) {
                 host_res[i] = basalt::core::kNotResident;
             }
         }
-    if (!res_upload())
-        { reply_fatal("publishing the lent slots' residency failed"); return; }   // device tables stale: untrusted
+    if (!res_publish())
+        { reply_fatal("publishing the lent slots' residency failed", true); return; }   // device tables stale: untrusted
     const auto t_lent = Clock::now();
     std::vector<std::string> done;   // the reply lines
     int groups = 0;
@@ -363,8 +368,8 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     p.lent.clear();
     p.lent_chunk = 0;
     p.first_now = -1;   // the prompt path lays its buffers out again at its next loan
-    if (!res_upload())
-        { reply_fatal("publishing the restored slots' residency failed"); return; }   // host and device tables diverged
+    if (!res_publish())
+        { reply_fatal("publishing the restored slots' residency failed", true); return; }   // host and device tables diverged
     const auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     if (video)
         basalt::log::info("basalt serve", "video encoder: %d groups of %d tokens in %lld cache slots (%.2f GiB), "

@@ -23,8 +23,9 @@ zero-RAM exclusive configuration with NO expert file-fallback traffic on the vis
    the runtime untrusted; the declaration is checked first after every dispatch.
 3. **Transactional restore**: tier D2D on `adapt_stream` or host fill on the queued
    stream; BOTH streams sync before any residency assignment; the encoder's `detach()`
-   must prove its stream finished before refills start; both `res_upload()` calls are
-   checked (publish-after-proof everywhere). Tier copy failures are never silent
+   must prove its stream finished before refills start; both residency publishes are
+   checked, and a failed one ends the engine (`res_publish`, publish-after-proof
+   everywhere). Tier copy failures are never silent
    (`fill_from_tier_ex`: tier-held-but-failed is an error, not a host fallback).
 4. **D6 lazy duplicate reclamation** (`PeerExperts::reclaim_duplicates`): when the
    vision preserve loop finds a tier's free list empty, it forgets tier copies of

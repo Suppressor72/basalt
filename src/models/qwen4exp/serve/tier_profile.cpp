@@ -113,7 +113,7 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
         }
     }
     if (!ver.wait_commit(e)) return false;
-    apply_pending(true);
+    if (!apply_pending(true)) { e = "PROBE adapt: the residency did not publish"; return false; }
     if (!xq_drain()) { e = "PROBE adapt: an adaptive swap failed"; return false; }
     if (peer.valid()) peer.apply_pending(true);
     if (cudaDeviceSynchronize() != cudaSuccess) {
@@ -224,7 +224,7 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
         todo.swap(later);
     }
     kept += (int64_t) todo.size();
-    res_upload();
+    if (!res_publish()) { e = "PROBE adapt: publishing the residency failed"; return false; }   // ends the engine
     relend();
     int64_t peer_moved = 0;
     if (peer.valid()) {

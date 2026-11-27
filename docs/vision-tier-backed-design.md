@@ -49,7 +49,7 @@ A. PRESERVE-BEFORE-LEND in `enc_command` (vision.cpp), before the `p.lent` colle
 B. RESTORE-FROM-TIERS after `vis_enc.detach()`: replace the blob() refill loop with:
    - `fill_from_tier(slot, layer, expert, adapt_stream)` first (D2D, 13.8/2.8 GB/s class);
    - host blob() fallback only when no tier holds it;
-   - sync BOTH streams before res_upload (adapt_stream + the queued stream-0 fills), same shape
+   - sync BOTH streams before the residency publishes (adapt_stream + the queued stream-0 fills), same shape
      as refill_issue's any_d2d handling.
 
 C. LEND FLOOR under zero-RAM: pass a synthesized `in_ram` view to image_lend_floor where an
@@ -95,7 +95,7 @@ page cache warm: still slower than D2D + it dirties 10+ GiB of page cache (RAM w
 - attach() failure path: if the encoder cannot be placed AFTER we preserved (landed experts on
   tiers), the restore loop must still run from tiers (not skip); today's early return on
   fill failure must not strand lent experts.
-- res_upload() timing: publish tier residency before attach (decode may run between?).
+- `res_publish()` timing: publish tier residency before attach (decode may run between?).
 - Concurrency: enc_command runs between requests (script command); no decode in flight - but
   verify the same assumption the prompt path makes.
 

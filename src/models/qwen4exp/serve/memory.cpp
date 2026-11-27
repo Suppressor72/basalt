@@ -103,7 +103,7 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
     if (!ver.wait_commit(e)) return false;
-    apply_pending(true);                     // the adaptive tier's swaps in flight land first
+    if (!apply_pending(true)) { e = "VRAM: the residency did not publish"; return false; }   // the adaptive tier's swaps in flight land first
     if (!xq_drain()) { e = "VRAM: an adaptive swap failed"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) {
         e = std::string("VRAM: ") + cudaGetErrorString(cudaGetLastError());
@@ -134,7 +134,7 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
                 vram_evicted.emplace_back((int32_t) i, host_res[i]);
                 host_res[i] = basalt::core::kNotResident;
             }
-        res_upload();
+        if (!res_publish()) { e = "VRAM: publishing the shrunken residency failed"; return false; }   // ends the engine
         if (!shrunk) return false;
     } else if (mapped < xcache.full_bytes()) {
         std::string gerr;
@@ -184,7 +184,7 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
         }
         vram_evicted.swap(keep_out);
         if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; return false; }
-        res_upload();
+        if (!res_publish()) { e = "VRAM: publishing the refilled residency failed"; return false; }   // ends the engine
         relend();
         // the slots hold the experts again: every expert in a slot below the loan has its RAM home freed (the
         // copy is the slots' now: those given up, those the loan range kept, and those the adaptive tier moved

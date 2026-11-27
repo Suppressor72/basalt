@@ -116,7 +116,7 @@ bool QfnRuntime::move_routed_below(int64_t first, const char* why, std::string& 
 
 bool QfnRuntime::kv_drain(std::string& e) {
     if (!ver.wait_commit(e)) return false;
-    apply_pending(true);
+    if (!apply_pending(true)) { e = "elastic KV: the residency did not publish"; return false; }
     if (!xq_drain()) { e = "elastic KV: an adaptive swap failed"; return false; }
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty()) { e = "elastic KV: a prompt's loan is still out"; return false; }
@@ -198,11 +198,7 @@ bool QfnRuntime::cache_regrow(std::string& e) {
     if (!xcache.sync_queued(ferr)) { e = "elastic KV: " + ferr; return false; }
     for (const auto& [pick, slot] : refilled) host_res[(size_t) pick] = slot;   // proven complete, all of them
     vram_evicted.swap(keep_out);   // after the syncs: a failure above leaves the records retryable
-    if (!res_upload()) {   // the device tables are what decode reads: divergence is untrusted
-        e = "elastic KV: publishing the regrown residency failed";
-        fatal = true;
-        return false;
-    }
+    if (!res_publish()) { e = "elastic KV: publishing the regrown residency failed"; return false; }   // ends the engine
     relend();
     return true;
 }
@@ -538,7 +534,7 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
                 host_res[i] = basalt::core::kNotResident;
                 off.push_back((int32_t) i);
             }
-        if (!res_upload()) { e = "elastic KV: publishing the shrunken residency failed"; fatal = true; return false; }
+        if (!res_publish()) { e = "elastic KV: publishing the shrunken residency failed"; return false; }   // ends the engine
         if (!shrunk)
             { e = "elastic KV: " + e; return false; }   // residency reconciled and published above either way
         relend();

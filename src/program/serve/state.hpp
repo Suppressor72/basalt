@@ -94,9 +94,11 @@ public:
     int announce();
     // set by a command that found the runtime untrusted (an unprovable restore, a stuck copy
     // stream): dispatch ends without running another command or batch window, the process exits
-    // without the graceful conversation flush, and the server restarts a fresh engine. Atomic:
-    // the window machinery may set it from the post-launch copy thread
+    // without the graceful conversation flush, and the server restarts a fresh engine. A window's entry refuses
+    // a fatal runtime, whatever set it. Atomic: the window machinery may set it from the post-launch copy thread
     std::atomic<bool> fatal{false};
+    /// The runtime was marked untrusted: nothing more runs on it that serves.
+    bool untrusted() const { return fatal.load(std::memory_order_acquire); }
     // ---- start and end
     virtual int init_before_input() = 0;
     virtual int init_after_input() = 0;

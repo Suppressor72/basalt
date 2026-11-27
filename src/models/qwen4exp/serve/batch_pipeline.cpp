@@ -16,6 +16,7 @@ bool QfnRuntime::group_active(int gi) {
 
 // one turn: serve every running stage, hand finished groups on, start what can start
 bool QfnRuntime::pump(bool may_start) {
+    if (untrusted()) return false;   // marked untrusted: no window runs on it
     ++pipe_tick;
     if (bt_windows == 0 && !pipe_inflight()) {
         bt_start = Clock::now();
@@ -87,7 +88,7 @@ bool QfnRuntime::pump(bool may_start) {
             G.inflight = true;
             G.stage = 0;
             drive.d.failed = false;
-            apply_pending(false);
+            if (!apply_pending(false)) return false;   // a residency that did not publish
         }
         PGroup& G = pg[(size_t) pick];
         basalt::core::progress().busy.store(true);

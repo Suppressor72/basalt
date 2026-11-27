@@ -58,6 +58,9 @@ Request::DoneCounts QfnRequest::done_counts() {
 }
 
 bool QfnRequest::tiers_settle() {
+    // a round whose failure marked the runtime untrusted stays as it is: its step would only fail again, here
+    // after the reply is out, and the engine ends on it
+    if (runtime_.untrusted()) return true;
     if (!runtime_.xq_drain()) return false;
     runtime_.xq_saturated = false;   // the next request starts at the base cap
     return true;
