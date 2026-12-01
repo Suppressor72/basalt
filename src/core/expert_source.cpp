@@ -466,6 +466,7 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
 }
 
 void FileExpertSource::close() {
+    advise_drop();
     repin_join();
     if (complement_arena_ != nullptr) {
         if (complement_allocation_.allocation_pinned()) complement_allocation_.reset();
@@ -1704,17 +1705,20 @@ const uint8_t* FileExpertSource::resident_blob(int64_t layer, int64_t expert) co
     return !override_.empty() ? override_[index] : nullptr;
 }
 
-// A helper thread issues the read-ahead so the caller never waits on the kernel.  The queue is bounded; a request
+// The decode callback selects file ranges.  The worker issues best-effort hints from a bounded queue; a request
 // that does not fit is dropped (the pages are then read on first touch, as without the advice).
 struct FileExpertSource::AdviseWorker {
-    explicit AdviseWorker(const FileExpertSource* s) : src(s), th([this] { run(); }) {}
+    AdviseWorker() {
+        q.reserve(kMaxQueued);   // the two buffers swap places: both stay allocated
+        batch.reserve(kMaxQueued);
+        th = std::thread([this] { run(); });
+    }
     ~AdviseWorker() {
         { std::lock_guard<std::mutex> g(mu); stop = true; }
         cv.notify_one();
         th.join();
     }
     void run() {
-        std::vector<std::pair<int32_t, int32_t>> batch;
         for (;;) {
             {
                 std::unique_lock<std::mutex> g(mu);
@@ -1722,27 +1726,45 @@ struct FileExpertSource::AdviseWorker {
                 if (q.empty()) return;
                 batch.swap(q);
             }
-            (void) src->advise_pairs(batch.data(), (int64_t) batch.size());
+            for (const auto& [p, bytes] : batch) basalt::platform::advise_willneed(p, bytes);
             batch.clear();
         }
     }
     static constexpr size_t kMaxQueued = 512;
-    const FileExpertSource* src;
     std::mutex mu;
     std::condition_variable cv;
-    std::vector<std::pair<int32_t, int32_t>> q;
+    std::vector<std::pair<const uint8_t*, uint64_t>> q;      // (address, bytes) of the file ranges to read ahead
+    std::vector<std::pair<const uint8_t*, uint64_t>> batch;   // the worker's, while it advises them
     bool stop = false;
-    std::thread th;
+    std::thread th;   // started last: the queue is ready first
 };
+
+// Clears queued file hints before close.  A batch already taken by the worker may still issue hints (the kernel
+// is told about addresses, none is read here).
+void FileExpertSource::advise_drop() {
+    if (!advise_worker_) return;
+    std::lock_guard<std::mutex> g(advise_worker_->mu);
+    advise_worker_->q.clear();
+}
 
 void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const {
     if (base_ == nullptr || ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;
-    std::call_once(advise_once_, [this] { advise_worker_.reset(new AdviseWorker(this)); });
+    std::pair<const uint8_t*, uint64_t> ranges[128];   // the caller's bound on the ids
+    size_t m = 0;
+    for (int64_t i = 0; i < n && m < 128; ++i) {
+        const int64_t e = ids[i];
+        if (layer < 0 || layer >= n_layers_ || e < 0 || e >= n_expert_) continue;
+        // an expert held in RAM is not read from the file
+        if (complement_ready_ && complement_offsets_[(size_t) layer * (size_t) n_expert_ + (size_t) e] != kNoComplement) continue;
+        if (const uint8_t* b = mapped_blob(layer, e)) ranges[m++] = {b, layer_blob_bytes_[(size_t) layer]};
+    }
+    if (m == 0) return;
+    std::call_once(advise_once_, [this] { advise_worker_.reset(new AdviseWorker); });
     AdviseWorker& w = *advise_worker_;
     {
         std::lock_guard<std::mutex> g(w.mu);
-        if (w.q.size() + (size_t) n > AdviseWorker::kMaxQueued) return;
-        for (int64_t i = 0; i < n; ++i) w.q.emplace_back((int32_t) layer, ids[i]);
+        if (w.q.size() + m > AdviseWorker::kMaxQueued) return;
+        w.q.insert(w.q.end(), ranges, ranges + m);
     }
     w.cv.notify_one();
 }
