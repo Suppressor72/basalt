@@ -289,6 +289,7 @@ int places() {
         src.homes_commit();
         require(src.has_resident(0, 9) && !src.spare_release_at(0, 9, src.place_of(0, 9)) && src.has_resident(0, 9),
                 "a home region's place is refused");
+        require(!src.spare_arena_place(src.place_of(0, 9)), "a home region's place is no place of the arena");
         require(src.home_release(0, 9) && src.homes_reclaim() > 0 && src.spares_free() == 2 * per_size, "the home goes back its own way");
     }
 
@@ -383,6 +384,7 @@ int places() {
     // the counts by what a place holds, its expert's bytes in it: free, RAM's only copy, and a copy a GPU holds too.
     // The places are taken first: a take takes any free place outside the home regions, so the copy an expert of the
     // complement gives up afterwards (no arena place) would have been one of them
+    const uint64_t complement_place = src.place_of(1, 60);   // an expert of the complement proper: no arena place
     uint64_t a0 = 0, a1 = 0, a2 = 0;
     uint8_t* r0 = src.spare_take(0, a0);
     uint8_t* r1 = src.spare_take(1, a1);
@@ -392,7 +394,12 @@ int places() {
     std::copy(src.blob(0, 10), src.blob(0, 10) + blob0, r0);   // experts the GPU cache holds: copies too many
     std::copy(src.blob(1, 10), src.blob(1, 10) + blob1, r1);
     std::copy(src.blob(1, 60), src.blob(1, 60) + blob1, r2);   // an expert no GPU holds: RAM's only copy
-    require(src.spare_land(0, 10, a0) && src.spare_land(1, 10, a1) && src.spare_land(1, 60, a2), "landed");
+    require(src.spare_land(0, 10, a0) && src.spare_land(1, 10, a1) && src.spare_land(1, 60, a2) &&
+                !src.spare_arena_place(complement_place), "landed; the complement proper is no arena place");
+    require(src.spare_arena_place(a0) && src.spare_arena_place(a2) && src.spare_arena_place(src.spare_first_offset()) &&
+                !src.spare_arena_place(src.spare_first_offset() - 1) && !src.spare_arena_place(src.spare_end_offset()) &&
+                !src.spare_arena_place(~0ull), "the arena is [first, end): a place of it, yes; "
+                "the complement's last byte, the end and no place, no");
     const std::vector<FileExpertSource::SpareCount> now = src.spare_counts([held](int32_t, int32_t e) { return e < held; });
     require(now.size() == 2 && now[0].places == per_size && now[1].places == per_size, "the arena's two sizes");
     require(now[0].free == per_size - 1 && now[0].backed == 1 && now[0].ram_only == 0 &&

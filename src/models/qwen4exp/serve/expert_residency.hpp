@@ -93,8 +93,17 @@ Preserve preserve_on_tiers(std::vector<Tier>& tiers, std::vector<int32_t>& want,
     return Preserve::done;
 }
 
-/// A swap place a round gave a victim, which the victim's tier held all along (the handoff `reassign` skipped).
+/// A swap place waiting to go back: one a round gave a victim which the victim's tier held all along (the handoff
+/// `reassign` skipped), or one an expert kept while a refill or a landing put it back on a card.
 struct SparePlace { int32_t layer, expert; uint64_t off; };
+
+/// Whether an adaptive swap's arriving expert gives its RAM place up: it did not come from a tier, and either the
+/// round took a place for the expert it displaced (the arriving one's place replenishes the pool) or its own is a
+/// place of the swap arena.  A place of another kind (the complement proper, a lend region's copy, a home) stays
+/// when nothing was taken for the displaced expert.
+inline bool swap_frees_place(bool from_tier, bool took_a_place, bool place_in_arena) {
+    return !from_tier && (took_a_place || place_in_arena);
+}
 
 /// Gives back the places of `places` whose expert a GPU holds again: the main card's copy counts as it is (it is
 /// published only once proven), a tier's while its slot is quiet (`holds_quiet`).  What cannot go back yet stays

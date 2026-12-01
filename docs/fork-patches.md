@@ -126,6 +126,9 @@ work and the residency work.
 - A promotion's handoff says how it ended (`Reassign`, `PeerExperts::reassign`): a victim its tier
   held all along gives back its place of the swap arena once a GPU holds it and nothing reads the
   place (`places_return`, serve/expert_residency.hpp, a CPU test); a place outside the arena stays.
+  The same for an expert back in a slot (the K/V regrow, a prompt's or an image's refill) or landed
+  on a tier. After a swap copies an expert from RAM, it returns that expert's place if it belongs to
+  the swap arena or the swap took a place for the displaced expert.
   Nothing takes an expert a tier is still bringing in, whose place that refill reads: not a swap, not
   the K/V regrow, not a second refill of it. A refill whose event was not recorded (`reassign`,
   `issue_pending`) is proven by a drain of the stream instead; when that fails too the engine ends,

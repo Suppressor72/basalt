@@ -366,6 +366,7 @@ void QfnRuntime::enc_command(const std::string& cmd) {
         if (!p.cache->sync_queued(e))
             { reply_fatal("the host refills of the lent slots did not complete: " + e); return; }
         for (const auto& [i, slot] : p.lent) host_res[(size_t) i] = slot;   // proven complete, all of them
+        homes_may_go(p.lent);   // back in their slots: a place of the swap arena is the return pass's
         if (!homed.empty()) {   // the host refills have read the homes: their RAM goes back
             const auto t_rel = Clock::now();
             const uint64_t freed = homes_release(homed, homed_from);

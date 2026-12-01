@@ -93,7 +93,7 @@ bool QfnRequest::refill_issue(PfPart& p, std::string& e, bool assign) {
 bool QfnRequest::refill_wait(PfPart& p, std::string& e) {
     const basalt::core::OnDevice on(p.dev);
     if (!p.cache->sync_queued(e)) return false;
-    runtime_.homes_kept_by_refill(p.lent);   // proven complete: what keeps a RAM place is the report's to know
+    runtime_.homes_may_go(p.lent);   // proven complete: a place of the swap arena is the return pass's
     p.lent.clear();
     p.lent_chunk = 0;
     return true;
@@ -103,7 +103,7 @@ bool QfnRequest::refill_one(PfPart& p, std::string& e) {
     if (p.lent.empty()) return true;
     if (ov_copied) {
         for (const auto& [i, slot] : p.lent) runtime_.host_res[(size_t) i] = slot;
-        runtime_.homes_kept_by_refill(p.lent);
+        runtime_.homes_may_go(p.lent);
         p.lent.clear();
         p.lent_chunk = 0;
         ov_copied = false;
@@ -258,8 +258,10 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                 // main-card slot and get published as an expert).  Only the encoder forgets copies, at its
                 // device-synced quiet (vision.cpp).
                 std::vector<EngineTier> tiers = runtime_.landing_tiers(*p.cache);
+                const std::vector<int32_t> wanted = lend_out;   // what the tiers land keeps a copy on a card: its place may go
                 if (preserve_on_tiers(tiers, lend_out, nullptr, runtime_.fatal, "a prompt loan", e) != Preserve::done)
                     { e = "prompt loan: " + e; return false; }
+                runtime_.landed_may_go(wanted, lend_out);
                 if (!lend_out.empty()) {
                     // preservation check: an expert with no tier landing and no RAM home falls to the
                     // mmap when its slot becomes a prompt buffer. The file always holds the weights, so

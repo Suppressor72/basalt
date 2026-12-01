@@ -199,8 +199,7 @@ bool QfnRuntime::cache_regrow(std::string& e) {
     if (!xcache.sync_queued(ferr)) { e = "elastic KV: " + ferr; return false; }
     for (const auto& [pick, slot] : refilled) {
         host_res[(size_t) pick] = slot;   // proven complete, all of them
-        if (basalt::core::diagnostics().decode_timing && src.has_resident((int64_t) pick / g.n_expert, pick % g.n_expert))
-            ++homes_kept_kv;   // the --decode-timing report's: back in a slot, its RAM place kept
+        home_may_go((int32_t) (pick / g.n_expert), (int32_t) (pick % g.n_expert));   // back in a slot: its place may go
     }
     vram_evicted.swap(keep_out);   // after the syncs: a failure above leaves the records retryable
     if (!res_publish()) { e = "elastic KV: publishing the regrown residency failed"; return false; }   // ends the engine
@@ -499,6 +498,7 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
             std::vector<int32_t> displaced;   // every expert whose slot the shrink takes
             for (size_t i = 0; i < host_res.size(); ++i)
                 if (host_res[i] >= first_live) displaced.push_back((int32_t) i);
+            const std::vector<int32_t> wanted = displaced;   // what the tiers land keeps a copy on a card: its place may go
             // no forgetting of copies here: this landing can run beside a decoding slot whose tier reads are
             // still streaming, and a slot a tier forgets may be one an in-flight read holds (mixed bytes land
             // in a main-card slot and get published as an expert).  What no tier has a spare for falls to the
@@ -506,6 +506,7 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
             std::vector<EngineTier> tiers = landing_tiers(xcache);
             if (preserve_on_tiers(tiers, displaced, nullptr, fatal, "elastic KV", e) != Preserve::done)
                 { e = "elastic KV: " + e; return false; }
+            landed_may_go(wanted, displaced);
         }
         bool shrunk = xcache.shrink(keep, e);
         const int64_t live = xcache.slots();   // a partial shrink still moved the live boundary

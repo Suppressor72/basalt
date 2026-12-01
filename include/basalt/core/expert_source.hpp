@@ -371,6 +371,10 @@ public:
     bool spare_release_at(int64_t layer, int64_t in, uint64_t off);
     /// The offset of (layer, expert)'s place, or `kNoComplement`.
     uint64_t place_of(int64_t layer, int64_t expert) const;
+    /// Whether `off` is a place of the swap arena (the free places laid out at the pin), not a home of another kind.
+    bool spare_arena_place(uint64_t off) const { return off >= spare_first_ && off < spare_end_; }
+    uint64_t spare_first_offset() const { return spare_first_; }   ///< the arena's first offset (its test)
+    uint64_t spare_end_offset() const { return spare_end_; }       ///< one past its last
     /// The swap arena by blob size, for a diagnostic (`held`: the experts a GPU holds too): each size's places, and
     /// of those how many are free and how many hold an expert a GPU holds (`backed`) or RAM's only copy.
     struct SpareCount { uint64_t bytes; int64_t places, free, backed, ram_only; };

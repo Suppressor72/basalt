@@ -336,13 +336,13 @@ private:
     bool xq_unsettled{};
     std::vector<std::pair<int32_t, int32_t>> xq_released{};
     std::vector<std::pair<int32_t, int32_t>> xq_xchg{};   // the incoming experts whose RAM places wait for the settle
-    // the places a round gave victims their tier held all along (a handoff `reassign` skipped): `places_return` frees
-    // them between windows, one entry per expert
+    // the places waiting for `places_return` (a round's victim its tier held all along; a refill's or a landing's
+    // expert back on a card), one entry per expert
     std::vector<SparePlace> xq_places{};
     // since the start, counted for the --decode-timing report alone: the handoffs by outcome, the places given back,
-    // the homes a refill to the main card left on its experts, and the blob size of the first deferral (0: none)
+    // the places a refill or a landing recorded for return, and the blob size of the first deferral (0: none)
     int64_t xq_handoff_queued{}, xq_handoff_duplicate{}, xq_handoff_kept{}, places_freed{};
-    int64_t homes_kept_kv{}, homes_kept_prompt{};
+    int64_t homes_noted{};   // refill and landing places recorded for return, one count per recording (the report's)
     uint64_t xq_first_noplace{};
     int S{};
     int S_mtp{};
@@ -470,8 +470,15 @@ private:
     void handoff(basalt::core::Reassign r, int32_t lout, int32_t out, bool placed);
     /// --decode-timing: the swap arena by blob size, and where its places went since the start.
     void report_places() const;
-    /// --decode-timing: the experts a prompt refill put back into their slots that keep a RAM place.
-    void homes_kept_by_refill(const std::vector<std::pair<int32_t, int32_t>>& lent);
+    /// An expert a GPU holds again (refilled into its slot, landed on a tier) may still hold a place of the swap
+    /// arena: the place is handed to `places_return`, which frees it where nothing reads it.  Places of other kinds
+    /// stay.
+    void home_may_go(int32_t layer, int32_t expert);
+    /// The same for every expert of `wanted` that is not in `left` (both in index order): what a tier landed.
+    void landed_may_go(const std::vector<int32_t>& wanted, const std::vector<int32_t>& left);
+    /// The same for every (index, slot) of `lent`: a refill's restored slots.
+    void homes_may_go(const std::vector<std::pair<int32_t, int32_t>>& lent);
+    void place_note(int32_t layer, int32_t expert, uint64_t off);
     void save_profile(const char* why);
     void make_view(basalt::core::SessionState& v, int b);
     int32_t loan_plan(int64_t live, int64_t& chunk);

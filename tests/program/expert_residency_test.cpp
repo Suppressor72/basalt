@@ -15,6 +15,7 @@
 
 using basalt::models::qwen4exp::serve::Preserve;
 using basalt::models::qwen4exp::serve::preserve_on_tiers;
+using basalt::models::qwen4exp::serve::swap_frees_place;
 using basalt::models::qwen4exp::serve::SparePlace;
 using basalt::models::qwen4exp::serve::return_spare_places;
 
@@ -273,6 +274,14 @@ int main() {
         const Outcome o = walk(t, want, &region);
         check(o.result == Preserve::failed && t[0].forgets == 1 && t[0].drains == 1 && t[0].in_flight == 0, "a failure on the second try is waited for too");
     }
+
+    // An arriving expert's RAM place goes back when it came from RAM and either a place was taken for the expert it
+    // displaced or its own is one of the swap arena's; from a tier there is none to give, and a place of another kind
+    // stays when nothing was taken
+    check(!swap_frees_place(true, true, true) && !swap_frees_place(true, false, true), "from a tier: no place to free, whatever else");
+    check(swap_frees_place(false, true, false) && swap_frees_place(false, true, true), "a place taken for the displaced expert: freed, of any kind");
+    check(swap_frees_place(false, false, true), "nothing taken, a place of the swap arena: freed");
+    check(!swap_frees_place(false, false, false), "nothing taken, a place of another kind: kept");
 
     // The places a skipped handoff left (the header's second walk): a victim a GPU holds again gives its place back,
     // once; one whose place may be its only copy keeps it until a GPU holds it; a stale entry frees nothing

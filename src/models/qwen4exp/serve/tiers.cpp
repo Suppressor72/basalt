@@ -716,7 +716,7 @@ bool QfnRuntime::xq_advance(bool wait) {
         const XSwap& x = xq[xi];
         if (xi < xq_failed.size() && xq_failed[xi]) continue;   // its copy never landed: publishing it would serve stale bytes
         host_res[(size_t) x.layer * g.n_expert + x.in] = x.slot;
-        if (x.xchg && !x.p2p) {   // the incoming expert's RAM place is free: it is in a slot now
+        if (swap_frees_place(x.p2p, x.xchg, src.spare_arena_place(src.place_of(x.layer, x.in)))) {
             if (nowait) xq_xchg.emplace_back(x.layer, x.in);   // its copy may still read the place: freed at the settle
             else src.spare_release(x.layer, x.in);
         }
@@ -765,31 +765,46 @@ bool QfnRuntime::xq_drain() {
 // it (`placed`: `xchg`) on record for `places_return`: no refill of its own will free it.  The counts are the
 // --decode-timing report's.
 void QfnRuntime::handoff(basalt::core::Reassign r, int32_t lout, int32_t out, bool placed) {
-    if (r == basalt::core::Reassign::duplicate && placed && src.has_resident(lout, out)) {
-        const uint64_t off = src.place_of(lout, out);
-        const auto it = std::find_if(xq_places.begin(), xq_places.end(),
-                                     [&](const SparePlace& p) { return p.layer == lout && p.expert == out; });
-        if (it != xq_places.end()) it->off = off;
-        else xq_places.push_back({lout, out, off});
-    }
+    if (r == basalt::core::Reassign::duplicate && placed && src.has_resident(lout, out))
+        place_note(lout, out, src.place_of(lout, out));
     if (!basalt::core::diagnostics().decode_timing) return;
     if (r == basalt::core::Reassign::queued) ++xq_handoff_queued;
     else if (r == basalt::core::Reassign::kept) ++xq_handoff_kept;
     else ++xq_handoff_duplicate;
 }
 
-// --decode-timing: the experts a refill put back into their slots that keep a RAM place
-void QfnRuntime::homes_kept_by_refill(const std::vector<std::pair<int32_t, int32_t>>& lent) {
-    if (!basalt::core::diagnostics().decode_timing) return;
+// One entry per expert: a later place of the same expert replaces the earlier one on record
+void QfnRuntime::place_note(int32_t layer, int32_t expert, uint64_t off) {
+    const auto it = std::find_if(xq_places.begin(), xq_places.end(),
+                                 [&](const SparePlace& p) { return p.layer == layer && p.expert == expert; });
+    if (it != xq_places.end()) it->off = off;
+    else xq_places.push_back({layer, expert, off});
+}
+
+void QfnRuntime::home_may_go(int32_t layer, int32_t expert) {
+    const uint64_t off = src.place_of(layer, expert);
+    if (!src.spare_arena_place(off)) return;
+    place_note(layer, expert, off);
+    if (basalt::core::diagnostics().decode_timing) ++homes_noted;
+}
+
+void QfnRuntime::landed_may_go(const std::vector<int32_t>& wanted, const std::vector<int32_t>& left) {
+    for (const int32_t i : wanted)
+        if (!std::binary_search(left.begin(), left.end(), i))
+            home_may_go((int32_t) (i / g.n_expert), (int32_t) (i % g.n_expert));
+}
+
+void QfnRuntime::homes_may_go(const std::vector<std::pair<int32_t, int32_t>>& lent) {
     for (const auto& [i, slot] : lent) {
         (void) slot;
-        if (src.has_resident(i / g.n_expert, i % g.n_expert)) ++homes_kept_prompt;
+        home_may_go((int32_t) (i / g.n_expert), (int32_t) (i % g.n_expert));
     }
 }
 
-// The places a skipped handoff left on victims a GPU holds again go back (expert_residency.hpp).  Between windows,
-// with no round in flight: a round still unsettled is proven first, and a victim a tier is still bringing in waits,
-// since each of those copies still reads a place.
+// The places waiting in the list go back (expert_residency.hpp): a handoff's victim its tier held all along, an
+// expert a refill or a landing put back on a card.  Between windows, with no round in flight: a round still
+// unsettled is proven first, and a victim a tier is still bringing in waits, since each of those copies still reads a
+// place.
 void QfnRuntime::places_return() {
     if (!tiers_trusted()) return;   // the engine ends on it
     if (xq_places.empty()) return;
@@ -828,11 +843,10 @@ void QfnRuntime::report_places() const {
     const std::string first = xq_first_noplace == 0 ? std::string("no deferral yet") :
         "first deferral: no place of " + std::to_string(xq_first_noplace / 1048576.0) + " MiB";
     basalt::log::info("basalt serve", "handoffs: %lld queued, %lld skipped (the tier held the victim), %lld skipped "
-                     "(nothing to land); %lld places returned, %zu waiting; homes kept by refills: KV %lld, prompt "
+                     "(nothing to land); %lld places returned, %zu waiting; refill and landing candidates recorded: "
                      "%lld; %s",
                       (long long) xq_handoff_queued, (long long) xq_handoff_duplicate, (long long) xq_handoff_kept,
-                      (long long) places_freed, xq_places.size(), (long long) homes_kept_kv, (long long) homes_kept_prompt,
-                      first.c_str());
+                      (long long) places_freed, xq_places.size(), (long long) homes_noted, first.c_str());
 }
 
 int QfnRuntime::init_tiers() {
