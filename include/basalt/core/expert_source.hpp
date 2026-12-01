@@ -366,6 +366,15 @@ public:
     bool spare_release(int64_t layer, int64_t in);
     /// A place `spare_take` gave, unused.
     void spare_return(int64_t layer, uint64_t off);
+    /// `in`'s place at `off` is free, as `spare_release` frees it: only a place inside the swap arena whose owner is
+    /// `in`, at `off`, now.  A place given to another expert since, or a home of another kind, stays.
+    bool spare_release_at(int64_t layer, int64_t in, uint64_t off);
+    /// The offset of (layer, expert)'s place, or `kNoComplement`.
+    uint64_t place_of(int64_t layer, int64_t expert) const;
+    /// The swap arena by blob size, for a diagnostic (`held`: the experts a GPU holds too): each size's places, and
+    /// of those how many are free and how many hold an expert a GPU holds (`backed`) or RAM's only copy.
+    struct SpareCount { uint64_t bytes; int64_t places, free, backed, ram_only; };
+    std::vector<SpareCount> spare_counts(const std::function<bool(int32_t, int32_t)>& held) const;
     /// After loading, before any reader runs: keeps more experts in RAM, in a second region placed after the first
     /// in the offset space, hottest first (`rank`) as far as ram_tier_room of the available RAM and the reserve allows,
     /// less the file cache's floor (set_file_cache) while experts stay in the file.
@@ -500,6 +509,8 @@ private:
     uint64_t places_gen_ = 0;   ///< places_generation
     int64_t spares_want_ = 0;
     std::vector<std::pair<uint64_t, uint64_t>> spare_free_;   // (offset, bytes) of free places
+    std::vector<std::pair<uint64_t, int64_t>> spare_sizes_;   // the arena's (blob bytes, places) by size, in arena order
+    uint64_t spare_first_ = 0, spare_end_ = 0;                // the arena's offsets [first, end): empty without places
     std::atomic<int64_t> file_reads_{0};
     int64_t reads_ = 0;
     int fd_ = -1;

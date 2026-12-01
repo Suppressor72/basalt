@@ -2,17 +2,21 @@
 // The elastic KV, a prompt loan and the image encoder give the experts whose main-card slots they take a copy on a
 // tier first. Through the same walk the engine calls: the fastest tier goes first and what it leaves goes to the
 // next; a sleeping tier is passed over; a copy failure is waited for before the caller hears of it; and no tier
-// forgets a copy for a caller that is not at a quiet point.
+// forgets a copy for a caller that is not at a quiet point.  The second walk gives the places a skipped handoff
+// left back: once a GPU holds the expert, and not while the only copy may be the place.
 #include "models/qwen4exp/serve/expert_residency.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
 
 using basalt::models::qwen4exp::serve::Preserve;
 using basalt::models::qwen4exp::serve::preserve_on_tiers;
+using basalt::models::qwen4exp::serve::SparePlace;
+using basalt::models::qwen4exp::serve::return_spare_places;
 
 namespace {
 int failures = 0;
@@ -40,6 +44,7 @@ struct Tier {
     int lands = 0, drains = 0, forgets = 0;
     std::vector<int32_t> forgotten, protect_seen, want_seen;
     int64_t needed_seen = 0;
+    std::vector<int32_t> busy;            // of `holds`: the experts whose slot something in flight touches
 
     bool awake() const { return awake_; }
     bool land(const std::vector<int32_t>& experts, std::vector<int32_t>& landed, std::string& err) {
@@ -84,6 +89,7 @@ struct Tier {
         }
         return n;
     }
+    bool holds_quiet(int64_t, int32_t expert) const { return has(holds, expert) && !has(busy, expert); }
 };
 
 // one walk over `tiers`: `want` comes back as what was left to the caller
@@ -266,6 +272,98 @@ int main() {
         const std::vector<int32_t> region = {3, 4, 5};
         const Outcome o = walk(t, want, &region);
         check(o.result == Preserve::failed && t[0].forgets == 1 && t[0].drains == 1 && t[0].in_flight == 0, "a failure on the second try is waited for too");
+    }
+
+    // The places a skipped handoff left (the header's second walk): a victim a GPU holds again gives its place back,
+    // once; one whose place may be its only copy keeps it until a GPU holds it; a stale entry frees nothing
+    {
+        constexpr int64_t n_expert = 16;
+        std::vector<Tier> t(2);
+        t[0].link_gbps = 30; t[0].holds = {7, 8};
+        t[1].link_gbps = 10; t[1].holds = {9};
+        t[1].busy = {9};                     // something in flight touches the slot of 9
+        std::vector<int32_t> res(2 * (size_t) n_expert, -1);
+        res[5] = 3;                          // back on the main card
+        std::vector<SparePlace> places = {{0, 7, 100}, {0, 9, 116}, {0, 10, 132}, {0, 5, 84}, {0, 7, 4096}};
+        std::vector<SparePlace> kept;
+        std::vector<uint64_t> gone;          // the offsets given back, in order
+        const auto release = [&](int32_t, int32_t, uint64_t off) {
+            if (off == 4096) return false;   // a place the expert no longer holds: not this call's to free
+            gone.push_back(off);
+            return true;
+        };
+        size_t freed = return_spare_places(t, places, res.data(), n_expert, kept, release);
+        check(freed == 2 && gone == std::vector<uint64_t>({100, 84}),
+              "a victim its tier holds quietly, and one back on the main card, give their places back");
+        check(kept.size() == 2 && kept[0].off == 116 && kept[1].off == 132,
+              "a slot something touches, and a place that may be the only copy, are kept");
+        t[1].busy.clear();
+        freed = return_spare_places(t, kept, res.data(), n_expert, places, release);
+        check(freed == 1 && places.size() == 1 && places[0].off == 132, "once nothing touches the slot, its expert gives its place back");
+        t[0].holds.push_back(10);
+        t[0].awake_ = false;                 // the only copy is on a sleeping tier
+        freed = return_spare_places(t, places, res.data(), n_expert, kept, release);
+        check(freed == 0 && kept.size() == 1, "a copy on a sleeping tier does not stand in for the place");
+        t[0].awake_ = true;
+        freed = return_spare_places(t, kept, res.data(), n_expert, places, release);
+        check(freed == 1 && places.empty() && gone.size() == 4, "awake, it does; nothing is left");
+    }
+    // The second walk at random too: a place goes back at most once, and only while a GPU holds its expert; what
+    // cannot go back is kept, in order
+    {
+        constexpr int64_t n_expert = 12;
+        uint64_t rng = 0x87654321;
+        auto next = [&]() { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; };
+        const auto same = [](const SparePlace& a, const SparePlace& b) {
+            return a.layer == b.layer && a.expert == b.expert && a.off == b.off;
+        };
+        const auto all_same = [&](const std::vector<SparePlace>& a, const std::vector<SparePlace>& b) {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i)
+                if (!same(a[i], b[i])) return false;
+            return true;
+        };
+        int with_kept = 0;
+        for (int trial = 0; trial < 3000; ++trial) {
+            const size_t nt = 1 + next() % 3;
+            std::vector<Tier> t(nt);
+            for (Tier& k : t) {
+                k.awake_ = next() % 5 != 0;
+                for (int d = (int) (next() % 6); d > 0; --d) {
+                    const int32_t x = (int32_t) (next() % n_expert);
+                    if (!has(k.holds, x)) k.holds.push_back(x);
+                }
+                k.busy = k.holds;
+                for (int32_t& x : k.busy)
+                    if (next() % 2) x = -1;
+            }
+            std::vector<int32_t> res((size_t) n_expert, -1);
+            for (int64_t e = 0; e < n_expert; ++e)
+                if (next() % 4 == 0) res[(size_t) e] = (int32_t) e;
+            std::vector<SparePlace> places, done, kept;
+            for (int k = 0; k < 6; ++k) places.push_back({0, (int32_t) (next() % n_expert), 16 + next() % 5});
+            const size_t freed = return_spare_places(t, places, res.data(), n_expert, kept, [&](int32_t l, int32_t e, uint64_t off) {
+                const SparePlace p{l, e, off};
+                const bool mine = std::none_of(done.begin(), done.end(), [&](const SparePlace& q) { return same(p, q); });
+                if (mine) done.push_back(p);
+                return mine;                 // the expert holds that place still
+            });
+            std::vector<SparePlace> want_kept, want_done;
+            for (const SparePlace& p : places) {
+                bool held = res[(size_t) p.expert] >= 0;
+                for (size_t k = 0; !held && k < nt; ++k)
+                    held = t[k].awake() && has(t[k].holds, p.expert) && !has(t[k].busy, p.expert);
+                if (!held) want_kept.push_back(p);
+                else if (std::none_of(want_done.begin(), want_done.end(), [&](const SparePlace& q) { return same(p, q); }))
+                    want_done.push_back(p);
+            }
+            if (freed != done.size() || !all_same(kept, want_kept) || !all_same(done, want_done)) {
+                std::printf("FAIL trial %d: %zu places, %zu freed, %zu kept\n", trial, places.size(), freed, kept.size());
+                return 1;
+            }
+            if (!kept.empty()) ++with_kept;
+        }
+        check(with_kept > 0, "the random walks keep places whose expert no GPU holds");
     }
 
     // The model, at random: after any walk every wanted expert is either left to the caller or held by exactly one

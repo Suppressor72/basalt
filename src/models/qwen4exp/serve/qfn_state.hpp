@@ -156,11 +156,15 @@ struct EngineTier {
     const int32_t* host_res;
     int64_t n_expert;
     double link_gbps;
+    std::atomic<bool>* fatal = nullptr;   // set when the tier could not prove a refill: the engine ends on it
     bool awake() const { return pe.valid() && !pe.asleep(); }
     bool land(const std::vector<int32_t>& experts, std::vector<int32_t>& landed, std::string& err) const {
-        return pe.exclusive_land_from_main(experts, host_res, n_expert, main, landed, err);
+        const bool ok = pe.exclusive_land_from_main(experts, host_res, n_expert, main, landed, err);
+        if (!ok && pe.untrusted() && fatal != nullptr) fatal->store(true);
+        return ok;
     }
     int drain(std::string& err) const { return pe.drain_failed(err); }
+    bool holds_quiet(int64_t layer, int32_t expert) const { return pe.holds_quiet(layer, expert); }
     // every expert still wanted has to fit what a forgotten slot frees
     int64_t forget_copies(const std::vector<int32_t>& protect, const std::vector<int32_t>& want, int64_t needed) const {
         uint64_t max_blob = 0;
@@ -331,6 +335,15 @@ private:
     cudaEvent_t p2p_ev{};
     bool xq_unsettled{};
     std::vector<std::pair<int32_t, int32_t>> xq_released{};
+    std::vector<std::pair<int32_t, int32_t>> xq_xchg{};   // the incoming experts whose RAM places wait for the settle
+    // the places a round gave victims their tier held all along (a handoff `reassign` skipped): `places_return` frees
+    // them between windows, one entry per expert
+    std::vector<SparePlace> xq_places{};
+    // since the start, counted for the --decode-timing report alone: the handoffs by outcome, the places given back,
+    // the homes a refill to the main card left on its experts, and the blob size of the first deferral (0: none)
+    int64_t xq_handoff_queued{}, xq_handoff_duplicate{}, xq_handoff_kept{}, places_freed{};
+    int64_t homes_kept_kv{}, homes_kept_prompt{};
+    uint64_t xq_first_noplace{};
     int S{};
     int S_mtp{};
     std::vector<int32_t> res_at_start{};
@@ -435,6 +448,13 @@ private:
     bool apply_pending(bool wait, bool exchanges = true);
     /// A wait for the adaptive copies.  False: it failed (logged, and the engine is marked fatal for it).
     bool copies_proven(cudaError_t err, const char* where);
+    /// The event a wait proves the adaptive copies by was recorded.  False: not (logged, the engine marked fatal).
+    bool copies_marked(cudaError_t err, const char* where);
+    /// The residency indices of the experts the tiers are bringing in: a refill of each still reads its RAM place.
+    std::vector<size_t> tiers_incoming() const;
+    bool brings(const std::vector<size_t>& incoming, int64_t layer, int32_t expert) const;
+    /// Every tier proved its refills.  False: one could not (logged, the engine marked fatal).
+    bool tiers_trusted();
     void rank_swaps(std::vector<Swap>& swaps, bool across);
     void rank_once(std::vector<Swap>& swaps, size_t room);
     bool adapt();
@@ -443,6 +463,15 @@ private:
     bool xq_round(std::vector<Swap>* ranked = nullptr);
     bool xq_advance(bool wait);
     bool xq_drain();
+    /// The places a skipped handoff left on victims a GPU holds again go back: between windows, no round in flight.
+    void places_return();
+    /// What a fast-path promotion's handoff ended as is counted; a victim its tier held all along keeps the place
+    /// the round gave it (`placed`) on record for `places_return`.
+    void handoff(basalt::core::Reassign r, int32_t lout, int32_t out, bool placed);
+    /// --decode-timing: the swap arena by blob size, and where its places went since the start.
+    void report_places() const;
+    /// --decode-timing: the experts a prompt refill put back into their slots that keep a RAM place.
+    void homes_kept_by_refill(const std::vector<std::pair<int32_t, int32_t>>& lent);
     void save_profile(const char* why);
     void make_view(basalt::core::SessionState& v, int b);
     int32_t loan_plan(int64_t live, int64_t& chunk);

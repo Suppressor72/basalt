@@ -62,6 +62,7 @@ bool QfnRequest::tiers_settle() {
     // after the reply is out, and the engine ends on it
     if (runtime_.untrusted()) return true;
     if (!runtime_.xq_drain()) return false;
+    runtime_.places_return();   // settled now, and no window of this request reads a place
     runtime_.xq_saturated = false;   // the next request starts at the base cap
     return true;
 }
@@ -123,6 +124,7 @@ void QfnRequest::report_request(const DoneCounts& dc) {
                              "VRAM tier, %lld blob reads from the file",
                      (double) runtime_.src.resident_bytes() / 1073741824.0, (long long) runtime_.src.exchanges(),
                      (long long) runtime_.src.file_reads());
+    if (dec_timing) runtime_.report_places();
     // the tiers, cumulative - GPU cache hits (the decode lookups above), RAM copy, files (SSD / OS cache)
     if (runtime_.srcp == &runtime_.src)
         basalt::log::info("basalt serve", "expert tiers: GPU %lld hits this request; since the start RAM %lld blobs, files %lld blobs "

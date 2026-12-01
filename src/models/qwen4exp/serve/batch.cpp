@@ -196,6 +196,11 @@ bool QfnRuntime::batch_step() {
         bool ok = true, acted = false;
         ++ba_win;
         if (ba_job && ba_thr.finished()) { ba_thr.join(); ba_job = false; }
+        if (untrusted()) return false;   // the flush job's copies or their event may have failed
+        if (!ba_job && xq_stage == 0) {   // no main round in flight or queued
+            places_return();
+            if (untrusted()) return false;
+        }
         if (!ba_job) {
             if (xq_stage != 0) {
                 if (cudaEventQuery(adapt_ev) == cudaSuccess) {
@@ -236,6 +241,7 @@ bool QfnRuntime::batch_step() {
         bt_miss0 = drive.d.multi_misses; bt_hits0 = drive.d.cache_hits; bt_pcie0 = drive.d.pcie_experts;
     }
     const Clock::time_point w0 = Clock::now();
+    if (untrusted()) return false;   // marked since the entry check: no window runs on it
     if (!ver.run_slot_segs(rows, lens, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
         std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
         return false;

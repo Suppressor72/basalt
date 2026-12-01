@@ -122,7 +122,15 @@ work and the residency work.
 - A failed adaptive-swap copy is never published (`xq_failed`, tiers.cpp).
 - A tier slot's capacity is checked at every placement (`slot_capacity`, peer_experts.cpp); slots
   are sized per layer.
-- A pending tier event that fails publishes nothing (`apply_pending`, `issue_pending`).
+- A failed wait on a recorded tier event prevents publication of the copies that wait would prove.
+- A promotion's handoff says how it ended (`Reassign`, `PeerExperts::reassign`): a victim its tier
+  held all along gives back its place of the swap arena once a GPU holds it and nothing reads the
+  place (`places_return`, serve/expert_residency.hpp, a CPU test); a place outside the arena stays.
+  Nothing takes an expert a tier is still bringing in, whose place that refill reads: not a swap, not
+  the K/V regrow, not a second refill of it. A refill whose event was not recorded (`reassign`,
+  `issue_pending`) is proven by a drain of the stream instead; when that fails too the engine ends,
+  and `issue_pending` latches the tier as well, as it does when an adaptive event on the main card
+  cannot be recorded.
 - The preservation of experts on the tiers is one walk with a CPU test
   (serve/expert_residency.hpp, tests/program/expert_residency_test.cpp): tier order, leftovers,
   the bounded wait for a failing tier's copies, and no forgotten copy outside a caller's

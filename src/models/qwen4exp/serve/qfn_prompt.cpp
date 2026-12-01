@@ -11,7 +11,9 @@ bool QfnRequest::prompt_begin() {
     il_parts = 0;   // the slots' windows run between this prompt's chunks
     il_ms = 0;
     // false: a residency that did not publish, or a swap that failed
-    return runtime_.apply_pending(true) && runtime_.xq_drain();
+    if (!(runtime_.apply_pending(true) && runtime_.xq_drain())) return false;
+    runtime_.places_return();   // before the prompt lends, at a main round's boundary; the pass holds what a tier reads
+    return !runtime_.untrusted();
 }
 
 Flow QfnRequest::set_sampling() {

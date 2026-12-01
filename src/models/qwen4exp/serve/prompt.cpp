@@ -93,6 +93,7 @@ bool QfnRequest::refill_issue(PfPart& p, std::string& e, bool assign) {
 bool QfnRequest::refill_wait(PfPart& p, std::string& e) {
     const basalt::core::OnDevice on(p.dev);
     if (!p.cache->sync_queued(e)) return false;
+    runtime_.homes_kept_by_refill(p.lent);   // proven complete: what keeps a RAM place is the report's to know
     p.lent.clear();
     p.lent_chunk = 0;
     return true;
@@ -102,6 +103,7 @@ bool QfnRequest::refill_one(PfPart& p, std::string& e) {
     if (p.lent.empty()) return true;
     if (ov_copied) {
         for (const auto& [i, slot] : p.lent) runtime_.host_res[(size_t) i] = slot;
+        runtime_.homes_kept_by_refill(p.lent);
         p.lent.clear();
         p.lent_chunk = 0;
         ov_copied = false;

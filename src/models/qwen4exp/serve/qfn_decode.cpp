@@ -167,6 +167,10 @@ inline int QfnRequest::before_window(int T, int64_t) {
             if (!runtime_.pending.empty()) basalt::core::decode_events().tag(1u << 1);
             if (!runtime_.apply_pending(true)) return no_window();
         }
+        // the places a skipped handoff left on victims a GPU holds again, at a main round's boundary (none in
+        // flight): the pass proves what is unsettled and holds what a tier still reads
+        if (runtime_.xq_stage == 0) runtime_.places_return();
+        if (runtime_.untrusted()) return no_window();
         // the elastic KV: the next window's cells backed before it runs (between windows, rare)
         if (runtime_.kv_floor > 0 && p + T + 64 > basalt::core::session_kv_cells(*runtime_.rsp)) {
             if (adapt_thr.joinable()) adapt_thr.join();

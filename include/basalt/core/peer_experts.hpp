@@ -35,6 +35,18 @@ namespace basalt::core {
 void set_peer_portable(bool on);
 bool peer_portable();
 
+/// How a promotion's handoff ended (`PeerExperts::reassign`).
+enum class Reassign {
+    queued,     ///< the victim's refill is on its way (or proven by a drain in place of a failed event record, and
+                ///< published): its slot is its own, and its RAM place free, once the copy is proven
+    duplicate,  ///< the tier held the victim all along: nothing is queued, and the RAM place the swap gave it is the
+                ///< caller's to return
+    kept,       ///< nothing is queued and the tier holds no copy of the victim: it keeps its RAM place
+    failed,     ///< nothing was queued (`err`): the victim keeps its RAM place
+    unproven,   ///< a copy was queued and neither its event nor a drain of the stream proves it (`err`): nothing is
+                ///< published, the slot stays unclaimed, and the runtime cannot be trusted to serve on
+};
+
 class PeerExperts {
 public:
     PeerExperts() = default;
@@ -191,6 +203,9 @@ public:
     /// return without waiting for them (`apply_pending` then lands them).  False when `wait` is off and they are not done.
     bool issue_pending(bool wait);
     bool has_pending() const { return !pending_.empty() || !evicting_.empty(); }
+    /// A refill whose completion could not be proven (said in the log): nothing more is published or swapped on this
+    /// tier, and the engine ends on it (`QfnRuntime::apply_pending`).
+    bool untrusted() const { return untrusted_; }
     /// The residency indices (layer * n_expert + expert) of the experts the peer is taking in: the last round's picks
     /// and any refill still landing.
     std::vector<size_t> incoming() const;
@@ -205,9 +220,13 @@ public:
     /// Copies (layer, expert)'s bytes from the peer's slot into `dst` on device 0 (queued on `stream`).
     bool copy_to(int64_t layer, int64_t expert, uint8_t* dst, cudaStream_t stream, std::string& err);
     /// PEER_PROMOTE: `in` of `layer` moved to the primary, which gave up `out` of `lout` (`blob`: its bytes in host
-    /// memory, a blob of the same size).  The slot `in` held takes `out`, resident at `apply_pending`.  Call only
-    /// between verify windows.
-    bool reassign(int64_t layer, int32_t in, int64_t lout, int32_t out, const uint8_t* blob, std::string& err);
+    /// memory, a blob of the same size).  The slot `in` held takes `out`, resident at `apply_pending` (how it
+    /// ended: `Reassign`).  Call only between verify windows.
+    Reassign reassign(int64_t layer, int32_t in, int64_t lout, int32_t out, const uint8_t* blob, std::string& err);
+    /// Whether this awake tier holds (layer, expert) in a slot nothing in flight touches: no refill writes it, no
+    /// eviction or promotion takes it.  Such a copy stands in for a RAM place of the expert.  Call between verify
+    /// windows.
+    bool holds_quiet(int64_t layer, int32_t expert) const;
     /// Between requests: each (slot, residency index) of `want` holds that expert afterwards, copied from the expert
     /// source; the slots it does not name keep theirs.  Lands any swap in flight first.  `moved` gets the slots
     /// rewritten.  Not with an exclusive tier.
@@ -239,6 +258,8 @@ private:
     static constexpr uint64_t kHasPlace = ~0ull;
     struct Evict { int32_t layer, in, out, slot; uint64_t off; };
     std::vector<Evict> evicting_;                     ///< exclusive swaps whose victim is still being copied to RAM
+    bool untrusted_ = false;                          ///< a refill could not be proven complete
+    bool drained_ = false;                            ///< the pending copies are proven by a drain of the stream, not an event
     cudaEvent_t evict_ev_ = nullptr;
     int64_t resident_ = 0, entries_ = 0, experts_ = 0, swaps_ = 0;
     cudaStream_t stream_ = nullptr, refill_ = nullptr;

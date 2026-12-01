@@ -6,6 +6,8 @@
 // before the slots are its: the tiers in the order of their links, the fastest first. The walk over the tiers is
 // here, once; what a taker does with an expert no tier had room for stays with it (RAM homes, the file, a warning,
 // a refusal).
+// A place a swap gave a victim that its tier held all along goes back through `return_spare_places`, once a GPU
+// holds the expert and nothing reads the place.
 // Nothing here touches a device: a taker hands over its tiers through four operations, so a test's model of a tier
 // walks the same code as the engine's.
 #pragma once
@@ -89,6 +91,28 @@ Preserve preserve_on_tiers(std::vector<Tier>& tiers, std::vector<int32_t>& want,
                              "this tier)", what, took, want.size());
     }
     return Preserve::done;
+}
+
+/// A swap place a round gave a victim, which the victim's tier held all along (the handoff `reassign` skipped).
+struct SparePlace { int32_t layer, expert; uint64_t off; };
+
+/// Gives back the places of `places` whose expert a GPU holds again: the main card's copy counts as it is (it is
+/// published only once proven), a tier's while its slot is quiet (`holds_quiet`).  What cannot go back yet stays
+/// with the caller, in `kept`.  `release(layer, expert, offset)` frees one place (false: the expert no longer holds
+/// that place, so the entry is dropped).  The places freed.
+template <class Tier, class Release>
+size_t return_spare_places(const std::vector<Tier>& tiers, const std::vector<SparePlace>& places, const int32_t* host_res,
+                           int64_t n_expert, std::vector<SparePlace>& kept, Release&& release) {
+    size_t freed = 0;
+    kept.clear();
+    for (const SparePlace& p : places) {
+        bool held = host_res[(size_t) p.layer * (size_t) n_expert + (size_t) p.expert] >= 0;
+        for (size_t k = 0; !held && k < tiers.size(); ++k)
+            held = tiers[k].awake() && tiers[k].holds_quiet(p.layer, p.expert);
+        if (!held) { kept.push_back(p); continue; }
+        if (release(p.layer, p.expert, p.off)) ++freed;
+    }
+    return freed;
 }
 
 }  // namespace basalt::models::qwen4exp::serve

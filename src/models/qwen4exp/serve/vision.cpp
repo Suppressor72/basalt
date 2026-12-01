@@ -248,8 +248,9 @@ void QfnRuntime::enc_command(const std::string& cmd) {
                 const size_t i = (size_t) (l * g.n_expert + ex);
                 if (host_res[i] >= first) region.push_back((int32_t) i);
             }
-        // `failed`: the walk waited for the failing tier's copies and nothing was cleared, so the cache is intact
-        // and the refusal is clean; `stuck`: a tier's copies never finished, and the engine ends
+        // `failed`: the walk waited for the failing tier's copies and nothing was cleared, so the cache is intact:
+        // the image is refused, or the engine ends when a tier is latched; `stuck`: a tier's copies could not be
+        // proven finished (a failed or late wait), and the engine ends
         std::vector<EngineTier> tiers = landing_tiers(*p.cache);
         const Preserve kept = preserve_on_tiers(tiers, lend_out, &region, fatal, "the image", e);
         if (kept == Preserve::stuck)
@@ -257,6 +258,7 @@ void QfnRuntime::enc_command(const std::string& cmd) {
         if (kept == Preserve::failed) {
             basalt::log::error("basalt serve", "image encoder: refused, preserving the experts the image "
                                "displaces failed: %s", e.c_str());
+            if (untrusted()) { reply_fatal("preserving the experts the image displaces failed: " + e, true); return; }
             reply_err("preserving the experts the image displaces failed: " + e, true);
             return;
         }

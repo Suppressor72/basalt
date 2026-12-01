@@ -110,6 +110,8 @@ void PeerExperts::close() {
     loaded_.clear();
     evicting_.clear();
     pending_.clear();
+    untrusted_ = false;
+    drained_ = false;
     device_ = -1;
 }
 
@@ -617,7 +619,7 @@ bool PeerExperts::finish(float* out, std::string& err) {
 }
 
 bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err) {
-    if (!evicting_.empty() || max_swaps <= 0) return true;
+    if (untrusted_ || !evicting_.empty() || max_swaps <= 0) return true;
     // experts whose refill is still landing are not resident yet: they must not be picked again as candidates
     // (their slots belong to no resident expert, so no victim can collide with them)
     std::vector<uint8_t> inflight;
@@ -686,8 +688,10 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
             return false;
         res_[out] = kNotResident;              // evicted now: the CPU computes it meanwhile
         pending_.emplace_back((int32_t) in, slot);
+        drained_ = false;
         ++swaps_;
     }
+    if (drained_) return true;   // nothing new to prove
     return ck(cudaEventRecord(refill_ev_, refill_), "refill event", err);
 }
 
@@ -699,36 +703,57 @@ std::vector<size_t> PeerExperts::incoming() const {
     return v;
 }
 
-bool PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out, const uint8_t* blob, std::string& err) {
+Reassign PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out, const uint8_t* blob, std::string& err) {
     const size_t i_in = (size_t) (layer * n_expert_ + in), i_out = (size_t) (lout * n_expert_ + out);
     const int32_t slot = res_[i_in];
     hold_[i_in] = 0;
-    if (slot < 0) return true;
+    if (slot < 0) return Reassign::kept;
     res_[i_in] = kNotResident;                 // the primary computes it from now on
-    if (res_[i_out] >= 0 || blob == nullptr) {
-        // nobody will take the unlinked slot below: return it to the spare pool (it leaked before, draining
-        // landing capacity a promotion at a time), unless an in-flight swap still writes it
-        bool inflight = false;
-        for (const auto& p : pending_)
-            if (p.second == slot) { inflight = true; break; }
-        if (!inflight)
-            for (const Evict& x : evicting_)
-                if (x.slot == slot) { inflight = true; break; }
-        if (!inflight) free_.push_back(slot);
-        return true;
-    }
+    bool inflight = false;   // an in-flight swap still writes the slot
     for (const auto& p : pending_)
-        if (p.second == slot) return true;
-    for (const Evict& x : evicting_)
-        if (x.slot == slot) return true;
+        if (p.second == slot) { inflight = true; break; }
+    if (!inflight)
+        for (const Evict& x : evicting_)
+            if (x.slot == slot) { inflight = true; break; }
+    if (inflight || res_[i_out] >= 0 || blob == nullptr) {
+        // nobody will take the unlinked slot below: back to the spare pool, unless an in-flight swap still writes it
+        if (!inflight) free_.push_back(slot);
+        return res_[i_out] >= 0 ? Reassign::duplicate : Reassign::kept;
+    }
     const auto& lay = basalt::kernels::cpu::expert_layout();
     On on(device_);
     if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), blob, (size_t) lay.blob_bytes(lout), cudaMemcpyHostToDevice,
                             refill_), "reassign", err))
-        return false;
+        return Reassign::failed;
     pending_.emplace_back((int32_t) i_out, slot);
+    drained_ = false;
     ++swaps_;
-    return ck(cudaEventRecord(refill_ev_, refill_), "reassign event", err);
+    if (ck(cudaEventRecord(refill_ev_, refill_), "reassign event", err)) return Reassign::queued;
+    err.clear();
+    // no event proves this copy: the stream itself has to, before anything may publish the slot or free the place
+    if (!ck(cudaStreamSynchronize(refill_), "a handoff's refill", err)) {
+        pending_.pop_back();
+        return Reassign::unproven;
+    }
+    basalt::log::warn("basalt", "peer experts: the event of a handoff's refill could not be recorded; the refill stream "
+                     "was drained instead");
+    res_[i_out] = slot;   // proven by the drain: as `apply_pending` would publish it
+    if (fsrc_ != nullptr) fsrc_->spare_release(lout, out);
+    pending_.pop_back();
+    drained_ = !pending_.empty();   // the drain proved the copies still pending
+    return Reassign::queued;
+}
+
+bool PeerExperts::holds_quiet(int64_t layer, int32_t expert) const {
+    if (device_ < 0 || !asleep_.empty() || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    const size_t i = (size_t) (layer * n_expert_ + expert);
+    const int32_t slot = res_[i];
+    if (slot < 0 || hold_[i]) return false;
+    for (const auto& p : pending_)
+        if (p.second == slot) return false;
+    for (const Evict& x : evicting_)
+        if (x.slot == slot) return false;   // the expert it evicts, or the one it refills into the slot
+    return true;
 }
 
 bool PeerExperts::copy_to(int64_t layer, int64_t expert, uint8_t* dst, cudaStream_t stream, std::string& err) {
@@ -963,6 +988,7 @@ bool PeerExperts::exclusive_land_from_main(const std::vector<int32_t>& experts, 
     if (experts.empty()) return true;
     if (!asleep_.empty()) { err = "peer experts: the tier is asleep"; return false; }
     apply_pending(true);
+    if (untrusted_) { err = "peer experts: a refill of this tier could not be proven complete: nothing lands on it"; return false; }
     const auto& lay = basalt::kernels::cpu::expert_layout();
     On on(device_);
     // reserve + enqueue every landing first, ONE sync, then publish: the per-expert synchronize
@@ -1165,16 +1191,26 @@ bool PeerExperts::issue_pending(bool wait) {
         }
         res_[(size_t) (x.layer * n_expert_ + x.out)] = kNotResident;
         pending_.emplace_back((int32_t) (x.layer * n_expert_ + x.in), x.slot);
+        drained_ = false;
         ++swaps_;
     }
     evicting_.clear();
-    return pending_.empty() || cudaEventRecord(refill_ev_, refill_) == cudaSuccess;
+    if (pending_.empty() || drained_) return true;   // nothing new to prove
+    if (cudaEventRecord(refill_ev_, refill_) == cudaSuccess) return true;
+    // no event proves these copies: the stream itself has to
+    const cudaError_t drain = cudaStreamSynchronize(refill_);
+    if (drain == cudaSuccess) { drained_ = true; return true; }
+    basalt::log::error("basalt serve", "peer experts: the refills' event could not be recorded and their stream would "
+                     "not drain (%s): nothing more is published on this tier", cudaGetErrorString(drain));
+    untrusted_ = true;   // a copy may still read a place: the entries stay, unpublished
+    return false;
 }
 
 void PeerExperts::apply_pending(bool wait) {
+    if (untrusted_) return;
     if (!issue_pending(wait)) return;
     if (pending_.empty()) return;
-    {
+    if (!drained_) {   // a drain proved them: no event is consulted
         On on(device_);
         if (wait) {
             if (cudaEventSynchronize(refill_ev_) != cudaSuccess) {
@@ -1191,6 +1227,7 @@ void PeerExperts::apply_pending(bool wait) {
             }
         } else if (cudaEventQuery(refill_ev_) != cudaSuccess) return;
     }
+    drained_ = false;
     for (const auto& [i, slot] : pending_) {
         res_[(size_t) i] = slot;
         if (fsrc_ != nullptr) fsrc_->spare_release((int64_t) i / n_expert_, (int64_t) i % n_expert_);   // peer-only now

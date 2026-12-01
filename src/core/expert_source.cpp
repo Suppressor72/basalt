@@ -512,6 +512,8 @@ void FileExpertSource::close() {
     staged_.clear();
     exchanges_ = 0;
     spare_free_.clear();
+    spare_sizes_.clear();
+    spare_first_ = spare_end_ = 0;
     file_reads_.store(0);
     complement_arena_ = nullptr;
     complement_host_ = nullptr;
@@ -1179,10 +1181,13 @@ bool FileExpertSource::pin_cache_complement(
     complement_lock_off_ = lock_off;
     complement_lent_slots_ = lend ? n_slots - keep_from : 0;
     spare_free_.clear();
+    spare_sizes_ = spare_sizes;
+    spare_first_ = spare_end_ = spare_at;
     {
         uint64_t at = spare_at;
         for (const auto& [b, n] : spare_sizes)
             for (int64_t i = 0; i < n; ++i, at += b) spare_free_.emplace_back(at, b);
+        spare_end_ = at;
         if (!spare_sizes.empty())
             basalt::log::info("basalt", "FileExpertSource: %lld free places for the adaptive swaps (%zu blob sizes, %.0f MiB)",
                          (long long) spare_free_.size(), spare_sizes.size(), (double) (at - spare_at) / 1048576.0);
@@ -1555,6 +1560,45 @@ bool FileExpertSource::spare_release(int64_t layer, int64_t in) {
     complement_offsets_[i] = kNoComplement;
     ++places_gen_;
     return true;
+}
+
+bool FileExpertSource::spare_release_at(int64_t layer, int64_t in, uint64_t off) {
+    if (off < spare_first_ || off >= spare_end_ || place_of(layer, in) != off) return false;
+    return spare_release(layer, in);
+}
+
+uint64_t FileExpertSource::place_of(int64_t layer, int64_t expert) const {
+    if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return kNoComplement;
+    const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    return i < complement_offsets_.size() ? complement_offsets_[i] : kNoComplement;
+}
+
+std::vector<FileExpertSource::SpareCount> FileExpertSource::spare_counts(
+    const std::function<bool(int32_t, int32_t)>& held) const {
+    std::vector<SpareCount> out;
+    if (!complement_ready_) return out;
+    for (const auto& [b, n] : spare_sizes_) out.push_back({b, n, 0, 0, 0});
+    const auto size_at = [&](uint64_t off) -> SpareCount* {   // the size class whose places cover `off`
+        uint64_t a = spare_first_;
+        for (SpareCount& s : out) {
+            const uint64_t end = a + (uint64_t) s.places * s.bytes;
+            if (off < end) return off >= a ? &s : nullptr;
+            a = end;
+        }
+        return nullptr;
+    };
+    for (const auto& [off, b] : spare_free_) {
+        SpareCount* s = size_at(off);
+        if (s != nullptr && s->bytes == b) ++s->free;
+    }
+    for (int64_t l = 0; l < n_layers_; ++l)
+        for (int64_t e = 0; e < n_expert_; ++e) {
+            const size_t i = (size_t) l * (size_t) n_expert_ + (size_t) e;
+            if (i >= complement_offsets_.size()) break;
+            SpareCount* s = size_at(complement_offsets_[i]);
+            if (s != nullptr) ++(held && held((int32_t) l, (int32_t) e) ? s->backed : s->ram_only);
+        }
+    return out;
 }
 
 bool FileExpertSource::equals_file(int64_t layer, int64_t expert, const uint8_t* bytes) const {

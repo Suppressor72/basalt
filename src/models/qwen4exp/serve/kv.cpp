@@ -141,9 +141,10 @@ bool QfnRuntime::cache_regrow(std::string& e) {
     }
     // no room to GROW still refills what earlier rounds left mapped-but-empty: the records survive until filled
     const int64_t live = xcache.slots();
+    const std::vector<size_t> incoming = tiers_incoming();   // not filled from here while a tier brings the expert in
     auto usable = [&](int64_t j) {
         const int64_t l = j / g.n_expert, ex = j % g.n_expert;
-        if (host_res[(size_t) j] >= 0) return false;
+        if (host_res[(size_t) j] >= 0 || brings(incoming, l, ex)) return false;
         // no RAM-home gate: every expert has a fill source now — the host copy when one exists,
         // the owning tier D2D (fill_from_tier below), or the mmap fallback. The old gate (only
         // RAM-resident experts eligible) rejected EVERY expert under the places-only complement
@@ -196,7 +197,11 @@ bool QfnRuntime::cache_regrow(std::string& e) {
         return false;
     }
     if (!xcache.sync_queued(ferr)) { e = "elastic KV: " + ferr; return false; }
-    for (const auto& [pick, slot] : refilled) host_res[(size_t) pick] = slot;   // proven complete, all of them
+    for (const auto& [pick, slot] : refilled) {
+        host_res[(size_t) pick] = slot;   // proven complete, all of them
+        if (basalt::core::diagnostics().decode_timing && src.has_resident((int64_t) pick / g.n_expert, pick % g.n_expert))
+            ++homes_kept_kv;   // the --decode-timing report's: back in a slot, its RAM place kept
+    }
     vram_evicted.swap(keep_out);   // after the syncs: a failure above leaves the records retryable
     if (!res_publish()) { e = "elastic KV: publishing the regrown residency failed"; return false; }   // ends the engine
     relend();

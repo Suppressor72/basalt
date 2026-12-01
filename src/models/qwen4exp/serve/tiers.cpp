@@ -109,6 +109,52 @@ bool QfnRuntime::copies_proven(cudaError_t err, const char* where) {
     return false;
 }
 
+// The event a wait proves the adaptive copies by was not recorded: an older event would prove nothing.  False: logged,
+// and the engine is marked fatal (nothing is published on it).
+bool QfnRuntime::copies_marked(cudaError_t err, const char* where) {
+    if (err == cudaSuccess) return true;
+    basalt::log::error("basalt serve", "recording the event of the adaptive copies on %s failed (%s): the device tables "
+                     "cannot be trusted to serve on", where, cudaGetErrorString(err));
+    fatal = true;
+    return false;
+}
+
+// The residency indices of the experts the tiers are bringing in (PeerExperts::incoming): a refill of each still reads
+// the expert's RAM place, so nothing else takes the expert, or frees the place, until the refill is proven.
+std::vector<size_t> QfnRuntime::tiers_incoming() const {
+    std::vector<size_t> out;
+    const auto add = [&](const basalt::core::PeerExperts& t) {
+        if (!t.valid()) return;
+        const std::vector<size_t> v = t.incoming();
+        out.insert(out.end(), v.begin(), v.end());
+    };
+    add(peer);
+    for (const auto& x : xpeers)
+        if (x) add(*x);
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+bool QfnRuntime::brings(const std::vector<size_t>& incoming, int64_t layer, int32_t expert) const {
+    return std::binary_search(incoming.begin(), incoming.end(), (size_t) layer * (size_t) g.n_expert + (size_t) expert);
+}
+
+// A tier could not prove a refill complete: nothing on it may be published, and no place it reads reused, so the
+// engine ends on it.  True while every tier is trusted.
+bool QfnRuntime::tiers_trusted() {
+    const auto ok = [&](const basalt::core::PeerExperts& t) {
+        if (!t.valid() || !t.untrusted()) return true;
+        basalt::log::error("basalt serve", "a tier could not prove a refill complete: the runtime cannot be trusted to serve on");
+        fatal = true;
+        return false;
+    };
+    if (!ok(peer)) return false;
+    for (const auto& x : xpeers)
+        if (x && !ok(*x)) return false;
+    return true;
+}
+
 // The engine's tiers for a preservation (expert_residency.hpp), in tier order: the primary peer, then each further
 // one.  A tier with no bandwidth of its own in the table ranks with the first.
 std::vector<EngineTier> QfnRuntime::landing_tiers(basalt::core::ExpertCache& main) {
@@ -117,6 +163,7 @@ std::vector<EngineTier> QfnRuntime::landing_tiers(basalt::core::ExpertCache& mai
     tiers.push_back({peer, main, host_res.data(), g.n_expert, gbps(0)});
     for (size_t q = 0; q < xpeers.size(); ++q)
         tiers.push_back({*xpeers[q], main, host_res.data(), g.n_expert, gbps(q + 1)});
+    for (EngineTier& t : tiers) t.fatal = &fatal;
     return tiers;
 }
 
@@ -188,6 +235,7 @@ bool QfnRuntime::apply_pending(bool wait, bool exchanges) {
         else if (xlanding[q]) { x.apply_pending(true); xlanding[q] = 0; }
         else if (x.has_pending()) { x.issue_pending(true); xlanding[q] = 1; }
     }
+    if (!tiers_trusted()) return false;   // the engine ends on it
     if (pending.empty()) return true;
     // the incoming experts are resident once their copies are proven complete: a wait that fails proves nothing
     if (wait) {
@@ -212,10 +260,18 @@ bool QfnRuntime::apply_pending(bool wait, bool exchanges) {
     pending.clear();
     if (!res_publish()) return false;   // the engine ends on it: nothing more is queued on a device that cannot be trusted
     // a promoted expert is CUDA0's now: its peer slot takes the expert CUDA0 gave up (in RAM since the commit)
+    const std::vector<size_t> incoming = tiers_incoming();
     for (const auto& p : promoted) {
         std::string perr;
-        if (!peer.reassign(p[0], p[1], p[0], p[2], srcp->blob(p[0], p[2]), perr))
-            basalt::log::warn("basalt serve", "%s", perr.c_str());
+        // a tier bringing the victim in reads its place still: no second refill of it (the slot goes back to the spares)
+        const uint8_t* blob = brings(incoming, p[0], p[2]) ? nullptr : srcp->blob(p[0], p[2]);
+        const auto r = peer.reassign(p[0], p[1], p[0], p[2], blob, perr);
+        if (r == basalt::core::Reassign::unproven) {
+            basalt::log::error("basalt serve", "%s: the runtime cannot be trusted to serve on", perr.c_str());
+            fatal = true;
+            return false;
+        }
+        if (r == basalt::core::Reassign::failed) basalt::log::warn("basalt serve", "%s", perr.c_str());
     }
     promoted.clear();
     return true;
@@ -223,6 +279,7 @@ bool QfnRuntime::apply_pending(bool wait, bool exchanges) {
 
 void QfnRuntime::rank_swaps(std::vector<Swap>& swaps, bool across) {
     swaps.clear();
+    const std::vector<size_t> incoming = tiers_incoming();   // not candidates: a tier's refill still reads their places
     if (across) {
         // one ranking over every layer: a layer that routes more experts than its slots hold takes the slots of
         // the least-routed experts of any layer, so the slots follow the request's layers; with every layer's
@@ -237,7 +294,7 @@ void QfnRuntime::rank_swaps(std::vector<Swap>& swaps, bool across) {
             for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                 const int32_t rk = prof_rank[(size_t) (l * g.n_expert + e)];
                 if (r[e] >= 0) vict.push_back({u[e], rk, (int32_t) l, e});
-                else if (u[e] >= 1.5f)
+                else if (u[e] >= 1.5f && !brings(incoming, l, e))
                     cand.push_back({peer.valid() && peer.has(l, e) ? u[e] - promote_margin : u[e], rk, (int32_t) l, e});
             }
         }
@@ -275,7 +332,7 @@ void QfnRuntime::rank_swaps(std::vector<Swap>& swaps, bool across) {
         for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
             if (r[e] < 0) {
                 const bool on_peer = peer.valid() && peer.has(l, e);
-                if (u[e] >= 2.0f)
+                if (u[e] >= 2.0f && !brings(incoming, l, e))
                     cand.emplace_back(on_peer ? u[e] - margin : u[e], e);
             }
             else vict.emplace_back(u[e], e);
@@ -300,6 +357,7 @@ void QfnRuntime::rank_once(std::vector<Swap>& swaps, size_t room) {
     std::vector<Ent> cand, vict;
     std::vector<uint8_t> taken(host_res.size(), 0);
     for (const Swap& s : swaps) taken[(size_t) s.lout * g.n_expert + s.out] = 1;
+    const std::vector<size_t> incoming = tiers_incoming();
     for (int64_t l = 0; l < g.n_layers; ++l) {
         const float* u = drive.d.usage.data() + l * g.n_expert;
         const int32_t* r = host_res.data() + l * g.n_expert;
@@ -307,7 +365,7 @@ void QfnRuntime::rank_once(std::vector<Swap>& swaps, size_t room) {
             const size_t i = (size_t) (l * g.n_expert + e);
             if (r[e] >= 0) {
                 if (!taken[i] && u[e] < 1.5f - once_bar) vict.push_back({u[e], prof_rank[i], (int32_t) l, e});
-            } else if (u[e] >= once_bar && u[e] < 1.5f && !(peer.valid() && peer.has(l, e))) {
+            } else if (u[e] >= once_bar && u[e] < 1.5f && !(peer.valid() && peer.has(l, e)) && !brings(incoming, l, e)) {
                 cand.push_back({u[e], prof_rank[i], (int32_t) l, e});
             }
         }
@@ -384,12 +442,12 @@ bool QfnRuntime::adapt() {
         pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
         if (peer.valid() && peer.has(s.layer, s.in)) promoted.push_back({s.layer, s.in, s.out});
     }
-    if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
+    if (!swaps.empty() && !copies_marked(cudaEventRecord(adapt_ev, adapt_stream), "the main card")) return false;
     (void) main_live;
     for (auto& st : stages)
         if (st->adapt_live) {
             const basalt::core::OnDevice on(st->dev);
-            cudaEventRecord(st->adapt_ev, st->adapt_stream);
+            if (!copies_marked(cudaEventRecord(st->adapt_ev, st->adapt_stream), "a stage")) return false;
         }
     // the routing counted since the start (each count adds up to 1 / (1 - --adapt-decay) over its decays: the
     // sum is proportional to the routing itself) - only with --expert-profile-save, else `heat` is empty
@@ -411,6 +469,8 @@ bool QfnRuntime::xq_settle() {
     if (!xq_unsettled) return true;
     // the copies must be proven complete before the RAM that backs them is released and the residency publishes
     if (!copies_proven(cudaEventSynchronize(adapt_ev), "the main card")) return false;
+    for (const auto& [l, e] : xq_xchg) src.spare_release(l, e);   // their copies read these places until now
+    xq_xchg.clear();
     for (const auto& [l, e] : xq_released) srcp->release(l, e);
     xq_released.clear();
     if (!res_publish()) return false;   // the engine ends on it
@@ -439,7 +499,10 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
     const auto& lay = basalt::kernels::cpu::expert_layout();
     std::set<size_t> taken;   // the round's victims
     for (const Swap& s : swaps) taken.insert((size_t) s.lout * g.n_expert + s.out);
+    // the picks beyond the base share follow the tiers' own: an expert a tier is bringing in is skipped here too
+    const std::vector<size_t> tier_busy = tiers_incoming();
     auto plan = [&](Swap s) -> bool {
+    if (std::binary_search(tier_busy.begin(), tier_busy.end(), (size_t) s.layer * g.n_expert + (size_t) s.in)) return true;
     // an expert only an exclusive tier holds is copied from that tier's VRAM; it needs a RAM place
     // for the one it replaces. The owner is whichever tier holds it (0 = the primary peer).
     // Under NON-exclusive boot the owner lookup is skipped (p2p=false) but an xpeers resident
@@ -472,7 +535,12 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
         uint64_t off = 0;
         if (xchg) {
             uint8_t* dst = src.spare_take(s.lout, off);
-            if (dst == nullptr) { ++n_noplace; return true; }   // no free place: a later round
+            if (dst == nullptr) {   // no free place: a later round
+                ++n_noplace;
+                if (xq_first_noplace == 0 && basalt::core::diagnostics().decode_timing)
+                    xq_first_noplace = lay.blob_bytes(s.lout);
+                return true;
+            }
             if (cudaMemcpyAsync(dst, xcache.device_slot(slot), (size_t) lay.blob_bytes(s.lout),
                                 cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
                 basalt::log::error("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
@@ -523,7 +591,7 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
     xq_noplace += (int64_t) n_noplace;
     xq_failed.assign(xq.size(), 0);   // set by the copy staging: a failed copy is never published below
     if (!xq.empty()) {
-        cudaEventRecord(adapt_ev, adapt_stream);
+        if (!copies_marked(cudaEventRecord(adapt_ev, adapt_stream), "the main card")) return false;
         xq_stage = 1;
     }
     for (float& v : drive.d.usage) v *= fast_decay;
@@ -574,7 +642,7 @@ bool QfnRuntime::xq_advance(bool wait) {
             }
             deferred = true;
         }
-        if (p2p) cudaEventRecord(p2p_ev, adapt_stream);
+        if (p2p && !copies_marked(cudaEventRecord(p2p_ev, adapt_stream), "a peer")) return false;
         const uint32_t* pw = nullptr;   // this round's landed words and number
         xq_words = xq_pin != nullptr && ver.landed_ok();
         if (xq_words) {
@@ -619,7 +687,12 @@ bool QfnRuntime::xq_advance(bool wait) {
                         fatal = true;
                     }
                 }
-                cudaEventRecord(adapt_ev, adapt_stream);
+                const cudaError_t rec = cudaEventRecord(adapt_ev, adapt_stream);
+                if (rec != cudaSuccess) {   // an older event would prove nothing
+                    basalt::log::error("basalt serve", "recording the event of the adaptive copies on the main card failed "
+                                 "(%s): the device tables cannot be trusted to serve on", cudaGetErrorString(rec));
+                    fatal = true;
+                }
             };
             // a copy from pageable RAM holds the calling thread until the copy runs, and a window launched ahead of it
             // waits for that thread to serve its rings: such a round's copies are queued here, before the window
@@ -630,7 +703,7 @@ bool QfnRuntime::xq_advance(bool wait) {
                 if (untrusted()) return false;   // a copy failed: its expert is never published
             }
         } else {
-            cudaEventRecord(adapt_ev, adapt_stream);
+            if (!copies_marked(cudaEventRecord(adapt_ev, adapt_stream), "the main card")) return false;
         }
         xq_stage = 2;
         return true;
@@ -643,7 +716,10 @@ bool QfnRuntime::xq_advance(bool wait) {
         const XSwap& x = xq[xi];
         if (xi < xq_failed.size() && xq_failed[xi]) continue;   // its copy never landed: publishing it would serve stale bytes
         host_res[(size_t) x.layer * g.n_expert + x.in] = x.slot;
-        if (x.xchg && !x.p2p) src.spare_release(x.layer, x.in);
+        if (x.xchg && !x.p2p) {   // the incoming expert's RAM place is free: it is in a slot now
+            if (nowait) xq_xchg.emplace_back(x.layer, x.in);   // its copy may still read the place: freed at the settle
+            else src.spare_release(x.layer, x.in);
+        }
         if (nowait) xq_released.emplace_back(x.layer, x.in);
         else srcp->release(x.layer, x.in);
     }
@@ -657,13 +733,22 @@ bool QfnRuntime::xq_advance(bool wait) {
     } else if (!res_publish()) {
         return false;   // the engine ends on it
     }
+    const std::vector<size_t> incoming = tiers_incoming();
     for (const XSwap& x : xq) {   // a promoted expert's tier slot takes the one CUDA0 gave up, from any layer
         if (!x.promo) continue;
         std::string perr;
         // owner -1 (the common non-exclusive case: the primary peer holds it) is tier 0
         basalt::core::PeerExperts& owner_tier = x.owner > 0 ? tier_of(x.owner) : peer;
-        if (!owner_tier.reassign(x.layer, x.in, x.lout, x.out, srcp->blob(x.lout, x.out), perr))
-            basalt::log::warn("basalt serve", "%s", perr.c_str());
+        // a tier bringing the victim in reads its place still: no second refill of it (the slot goes back to the spares)
+        const uint8_t* blob = brings(incoming, x.lout, x.out) ? nullptr : srcp->blob(x.lout, x.out);
+        const auto r = owner_tier.reassign(x.layer, x.in, x.lout, x.out, blob, perr);
+        if (r == basalt::core::Reassign::unproven) {
+            basalt::log::error("basalt serve", "%s: the runtime cannot be trusted to serve on", perr.c_str());
+            fatal = true;
+            return false;
+        }
+        if (r == basalt::core::Reassign::failed) basalt::log::warn("basalt serve", "%s", perr.c_str());
+        else handoff(r, x.lout, x.out, x.xchg);
     }
     xq.clear();
     xq_stage = 0;
@@ -674,6 +759,80 @@ bool QfnRuntime::xq_drain() {
     while (xq_stage != 0)
         if (!xq_advance(true)) return false;
     return xq_settle();
+}
+
+// What a fast-path promotion's handoff ended as.  A victim its tier held all along keeps the place the round gave
+// it (`placed`: `xchg`) on record for `places_return`: no refill of its own will free it.  The counts are the
+// --decode-timing report's.
+void QfnRuntime::handoff(basalt::core::Reassign r, int32_t lout, int32_t out, bool placed) {
+    if (r == basalt::core::Reassign::duplicate && placed && src.has_resident(lout, out)) {
+        const uint64_t off = src.place_of(lout, out);
+        const auto it = std::find_if(xq_places.begin(), xq_places.end(),
+                                     [&](const SparePlace& p) { return p.layer == lout && p.expert == out; });
+        if (it != xq_places.end()) it->off = off;
+        else xq_places.push_back({lout, out, off});
+    }
+    if (!basalt::core::diagnostics().decode_timing) return;
+    if (r == basalt::core::Reassign::queued) ++xq_handoff_queued;
+    else if (r == basalt::core::Reassign::kept) ++xq_handoff_kept;
+    else ++xq_handoff_duplicate;
+}
+
+// --decode-timing: the experts a refill put back into their slots that keep a RAM place
+void QfnRuntime::homes_kept_by_refill(const std::vector<std::pair<int32_t, int32_t>>& lent) {
+    if (!basalt::core::diagnostics().decode_timing) return;
+    for (const auto& [i, slot] : lent) {
+        (void) slot;
+        if (src.has_resident(i / g.n_expert, i % g.n_expert)) ++homes_kept_prompt;
+    }
+}
+
+// The places a skipped handoff left on victims a GPU holds again go back (expert_residency.hpp).  Between windows,
+// with no round in flight: a round still unsettled is proven first, and a victim a tier is still bringing in waits,
+// since each of those copies still reads a place.
+void QfnRuntime::places_return() {
+    if (!tiers_trusted()) return;   // the engine ends on it
+    if (xq_places.empty()) return;
+    if (xq_unsettled && !xq_settle()) return;   // the engine ends on it
+    std::vector<SparePlace> ready, waiting;
+    const std::vector<size_t> incoming = tiers_incoming();
+    for (const SparePlace& p : xq_places) {
+        if (src.place_of(p.layer, p.expert) != p.off) continue;   // given up since: not this list's any more
+        (brings(incoming, p.layer, p.expert) ? waiting : ready).push_back(p);
+    }
+    const std::vector<EngineTier> tiers = landing_tiers(xcache);
+    std::vector<SparePlace> kept;
+    const size_t freed = return_spare_places(
+        tiers, ready, host_res.data(), g.n_expert, kept,
+        [this](int32_t layer, int32_t expert, uint64_t off) { return src.spare_release_at(layer, expert, off); });
+    if (basalt::core::diagnostics().decode_timing) places_freed += (int64_t) freed;
+    kept.insert(kept.end(), waiting.begin(), waiting.end());
+    xq_places.swap(kept);
+}
+
+// --decode-timing: the swap arena by blob size, and where its places went since the start
+void QfnRuntime::report_places() const {
+    const auto listed = [&](int32_t l, int32_t e) {   // the residency tables' word, not a proven copy
+        if (host_res[(size_t) l * g.n_expert + (size_t) e] >= 0) return true;
+        if (peer.valid() && peer.has(l, e)) return true;
+        for (const auto& x : xpeers)
+            if (x && x->valid() && x->has(l, e)) return true;
+        return false;
+    };
+    for (const auto& s : src.spare_counts(listed))
+        basalt::log::info("basalt serve", "swap places, %.1f MiB: %lld of %lld free, %lld an expert a GPU lists, "
+                         "%lld RAM only, %lld taken and not landed",
+                          (double) s.bytes / 1048576.0, (long long) s.free, (long long) s.places,
+                          (long long) s.backed, (long long) s.ram_only,
+                          (long long) (s.places - s.free - s.backed - s.ram_only));
+    const std::string first = xq_first_noplace == 0 ? std::string("no deferral yet") :
+        "first deferral: no place of " + std::to_string(xq_first_noplace / 1048576.0) + " MiB";
+    basalt::log::info("basalt serve", "handoffs: %lld queued, %lld skipped (the tier held the victim), %lld skipped "
+                     "(nothing to land); %lld places returned, %zu waiting; homes kept by refills: KV %lld, prompt "
+                     "%lld; %s",
+                      (long long) xq_handoff_queued, (long long) xq_handoff_duplicate, (long long) xq_handoff_kept,
+                      (long long) places_freed, xq_places.size(), (long long) homes_kept_kv, (long long) homes_kept_prompt,
+                      first.c_str());
 }
 
 int QfnRuntime::init_tiers() {
