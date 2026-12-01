@@ -161,8 +161,17 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     if (ba_job) { ba_thr.join(); ba_job = false; }
     if (!ver.wait_commit(e)) { reply_err(e); return; }
     if (!apply_pending(true)) { reply_fatal("the residency did not publish", true); return; }
-    if (!xq_drain()) { reply_err("an adaptive swap failed"); return; }
-    if (cudaDeviceSynchronize() != cudaSuccess) { reply_err(std::string("device: ") + cudaGetErrorString(cudaGetLastError())); return; }
+    if (!xq_drain()) {
+        if (untrusted()) reply_fatal("an adaptive swap failed", true);
+        else reply_err("an adaptive swap failed");
+        return;
+    }
+    const cudaError_t waited = cudaDeviceSynchronize();
+    if (waited != cudaSuccess) {   // the device's state is unproven: nothing more can be trusted to wait on it
+        (void) cudaGetLastError();
+        reply_fatal(std::string("waiting for the device failed: ") + cudaGetErrorString(waited));
+        return;
+    }
     PfPart& p = pf_parts[0];
     if (!p.lent.empty()) { reply_err("a prompt's loan is still out"); return; }
     int64_t k = serve_loans::cache_slots_for(*p.cache, vis_enc.arena_bytes(tokens));

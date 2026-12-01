@@ -83,6 +83,6 @@ corruption-class findings.
   /v1/models automatically; image parts accept data URLs or local paths, video parts
   the same (y4m verified; containers the engine's FFmpeg reads).
 - Residuals (documented, none blocking): batch-reader generation binding (upstream);
-  memory.cpp VRAM rollback transactionality (NVDEC loan gated off under exclusive);
+  the NVDEC loan gated off under exclusive;
   mixed-size reclaim refinement; H.264/NVDEC decode validation; non-exclusive-boot
   empirical testing of the publish-suppression paths.

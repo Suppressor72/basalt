@@ -64,15 +64,20 @@ bool QfnRuntime::home_given_up(int64_t live, std::string& e) {
 // Each expert of `give` is copied from its live cache slot `slots[k]` into a RAM home, and reads from there from
 // the commit on like the compact copy's.  1: committed.  0: refused, nothing taken (the RAM above the floor cannot
 // hold them, a swap is in flight).  -1: a copy or its wait failed; nothing is committed, and the regions go only
-// once the device is proven drained - a wait that fails proves nothing.
+// once the device is proven drained - a wait that fails proves nothing, and the engine is marked fatal for it.
 int QfnRuntime::experts_to_homes(const std::vector<std::pair<int32_t, int32_t>>& give, const std::vector<int32_t>& slots,
                                  std::string& e) {
     std::vector<uint8_t*> dst;
     if (!src.homes_take(give, e, dst)) return 0;
     const auto fail = [&]() {
-        const bool drained = cudaDeviceSynchronize() == cudaSuccess;   // queued copies stop before their regions go
+        const cudaError_t err = cudaDeviceSynchronize();   // queued copies stop before their regions go
         (void) cudaGetLastError();
-        if (drained) src.homes_abort();
+        if (err == cudaSuccess) src.homes_abort();
+        else {
+            basalt::log::error("basalt serve", "waiting for the copies into RAM homes failed (%s): the runtime cannot be "
+                             "trusted to serve on", cudaGetErrorString(err));
+            fatal = true;
+        }
         return -1;
     };
     for (size_t k = 0; k < give.size(); ++k) {
@@ -82,8 +87,9 @@ int QfnRuntime::experts_to_homes(const std::vector<std::pair<int32_t, int32_t>>&
             return fail();
         }
     }
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        e = std::string("copying the experts to RAM failed: ") + cudaGetErrorString(cudaGetLastError());
+    const cudaError_t waited = cudaDeviceSynchronize();
+    if (waited != cudaSuccess) {
+        e = std::string("copying the experts to RAM failed: ") + cudaGetErrorString(waited);
         return fail();
     }
     src.homes_commit();
@@ -122,8 +128,13 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
     if (!ver.wait_commit(e)) return false;
     if (!apply_pending(true)) { e = "VRAM: the residency did not publish"; return false; }   // the adaptive tier's swaps in flight land first
     if (!xq_drain()) { e = "VRAM: an adaptive swap failed"; return false; }
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        e = std::string("VRAM: ") + cudaGetErrorString(cudaGetLastError());
+    const cudaError_t waited = cudaDeviceSynchronize();
+    if (waited != cudaSuccess) {   // the device's state is unproven: nothing more can be trusted to wait on it
+        basalt::log::error("basalt serve", "VRAM: waiting for the device failed (%s): the runtime cannot be trusted to "
+                         "serve on", cudaGetErrorString(waited));
+        (void) cudaGetLastError();
+        fatal = true;
+        e = "VRAM: waiting for the device failed: " + std::string(cudaGetErrorString(waited));
         return false;
     }
     const auto t0 = Clock::now();
@@ -142,7 +153,7 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
             keep = floor_b;
             note = " (the cache keeps its smallest size: the prompt path's buffers)";
         }
-        if (!home_given_up(xcache.slots_after_shrink(keep), e)) { e = "VRAM: " + e + " (nothing changed)"; return false; }
+        if (!home_given_up(xcache.slots_after_shrink(keep), e)) { e = "VRAM: " + e; return false; }
         // the homes are committed by now: whatever the shrink left or took is followed from the cache itself
         const bool shrunk = xcache.shrink(keep, e);
         const int64_t live = xcache.slots();
@@ -159,55 +170,65 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
         const int64_t live = xcache.slots();
         std::string ferr;
         std::vector<std::pair<int32_t, int32_t>> keep_out;
-        struct Fill { int32_t slot; const uint8_t* b; int64_t bytes; };
+        std::vector<int8_t> picked(host_res.size(), 0);   // one expert per refill: two slots claiming it strand one
+        std::vector<int8_t> taken((size_t) live, 0);      // the slots that hold an expert, or are about to
+        for (size_t i = 0; i < host_res.size(); ++i)
+            if (host_res[i] >= 0 && host_res[i] < live) taken[(size_t) host_res[i]] = 1;
+        struct Fill { int32_t slot; const uint8_t* b; int64_t bytes; int64_t pick; };   // resident only once its copy is proven
         std::vector<Fill> fills;
         for (const auto& [i, slot] : vram_evicted) {
             if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
+            if (taken[(size_t) slot]) continue;   // filled by another path since the eviction (a probe, a swap): a stale record
             const int64_t layer = i / g.n_expert;
-            int64_t pick = i;
-            if (host_res[(size_t) i] >= 0) {   // back already (the adaptive tier): the layer's most-routed miss
-                pick = -1;
+            int64_t pick = host_res[(size_t) i] < 0 && !picked[(size_t) i] ? i : -1;
+            if (pick < 0) {   // back already (the adaptive tier), or claimed above: the layer's most-routed miss
                 float best = -1.0f;
                 for (int64_t ex = 0; ex < g.n_expert; ++ex) {
-                    const size_t j = (size_t) (layer * g.n_expert + ex);
-                    if (host_res[j] >= 0 || (src.complement_ready() && !src.has_resident(layer, ex))) continue;
-                    const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
-                    if (u > best) { best = u; pick = (int64_t) j; }
+                    const int64_t j = layer * g.n_expert + ex;
+                    if (host_res[(size_t) j] >= 0 || picked[(size_t) j] ||
+                        (src.complement_ready() && !src.has_resident(layer, ex))) continue;
+                    const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) j];
+                    if (u > best) { best = u; pick = j; }
                 }
             }
             if (pick < 0) continue;
+            picked[(size_t) pick] = 1;
+            taken[(size_t) slot] = 1;
             const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
             if (b == nullptr) {
                 e = "VRAM: refilling the cache failed: an expert has no RAM copy";
                 return false;
             }
-            fills.push_back({slot, b, (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer)});
-            host_res[(size_t) pick] = slot;
+            fills.push_back({slot, b, (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer), pick});
         }
-        // after a SLEEP the RAM copy is registered again in address order (WAKE): the copies follow it
+        // refill in registration order (after a SLEEP the RAM copy is registered again, WAKE).  A failed refill
+        // ends the runtime before anything is published.
+        const auto refill_failed = [&](const std::string& why) {
+            basalt::log::error("basalt serve", "%s: the runtime cannot be trusted to serve on", why.c_str());
+            fatal = true;
+            e = "VRAM: " + why;
+            return false;
+        };
         const bool repinning = src.complement_unpinned();
         if (repinning)
             std::sort(fills.begin(), fills.end(),
                       [](const Fill& x, const Fill& y) { return std::less<const uint8_t*>()(x.b, y.b); });
         for (const Fill& f : fills) {
-            if (repinning && !src.repin_wait(f.b, (uint64_t) f.bytes)) {
-                e = "VRAM: the RAM copy could not be registered again";
-                return false;
-            }
-            if (!xcache.fill_slot_queued(f.slot, f.b, ferr, f.bytes)) {
-                e = "VRAM: refilling the cache failed: " + ferr;
-                return false;
-            }
+            if (repinning && !src.repin_wait(f.b, (uint64_t) f.bytes)) return refill_failed("the RAM copy could not be registered again");
+            if (!xcache.fill_slot_queued(f.slot, f.b, ferr, f.bytes)) return refill_failed("refilling the cache failed: " + ferr);
         }
+        // wait before ANY residency is published: a slot claimed resident whose bytes have not landed is a wrong answer
+        if (!xcache.sync_queued(ferr)) return refill_failed(ferr);
+        for (const Fill& f : fills) host_res[(size_t) f.pick] = f.slot;   // proven complete, all of them
         vram_evicted.swap(keep_out);
-        if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; return false; }
         if (!res_publish()) { e = "VRAM: publishing the refilled residency failed"; return false; }   // ends the engine
         relend();
-        // the slots hold the experts again: every expert in a slot below the loan has its RAM home freed (the
-        // copy is the slots' now: those given up, those the loan range kept, and those the adaptive tier moved
-        // back).  The loan's own slots keep theirs: a prompt overwrites them and reads those experts from RAM.
+        // Below the loan, queue swap places for refilled experts and release RAM homes.  Prompts overwrite the
+        // loan slots and need their backing.
+        const int64_t loan_from = pf_parts.empty() || pf_parts[0].first < 0 ? INT64_MAX : pf_parts[0].first;
+        for (const Fill& f : fills)
+            if (f.slot < loan_from) home_may_go((int32_t) (f.pick / g.n_expert), (int32_t) (f.pick % g.n_expert));
         if (src.complement_ready()) {
-            const int64_t loan_from = pf_parts.empty() || pf_parts[0].first < 0 ? INT64_MAX : pf_parts[0].first;
             size_t released = 0;
             for (size_t j = 0; j < host_res.size(); ++j)
                 if (host_res[j] >= 0 && host_res[j] < loan_from &&

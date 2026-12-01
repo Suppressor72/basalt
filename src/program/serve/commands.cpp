@@ -92,6 +92,11 @@ Flow Runtime::dispatch() {
         std::string verr;
         if (batch_on()) verr = "VRAM: not while batch slots are decoding";
         else vram_command(line, verr, false);
+        if (untrusted()) {   // the engine ends on it; the server reads the prefix
+            std::printf("ERR fatal: %s\n", verr.empty() ? "the runtime cannot be trusted to serve on" : verr.c_str());
+            std::fflush(stdout);
+            return Flow::fatal;
+        }
         if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
         std::fflush(stdout);
         return Flow::next;
@@ -106,6 +111,11 @@ Flow Runtime::dispatch() {
             verr = line + ": not while batch slots are decoding";
         } else {
             sleep_command(down, verr);
+        }
+        if (untrusted()) {   // the engine ends on it; the server reads the prefix, and no guard changes
+            std::printf("ERR fatal: %s\n", verr.empty() ? "the runtime cannot be trusted to serve on" : verr.c_str());
+            std::fflush(stdout);
+            return Flow::fatal;
         }
         // asleep, the driver holds the engine's GPU state in RAM until the wake: the RAM guard judges no reading
         // then (no shed, no admission wait from it), and judges a fresh one at the wake

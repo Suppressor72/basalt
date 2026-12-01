@@ -126,14 +126,22 @@ work and the residency work.
 - A promotion's handoff says how it ended (`Reassign`, `PeerExperts::reassign`): a victim its tier
   held all along gives back its place of the swap arena once a GPU holds it and nothing reads the
   place (`places_return`, serve/expert_residency.hpp, a CPU test); a place outside the arena stays.
-  The same for an expert back in a slot (the K/V regrow, a prompt's or an image's refill) or landed
-  on a tier. After a swap copies an expert from RAM, it returns that expert's place if it belongs to
+  The same for an expert back in a slot (the K/V regrow, the VRAM command's regrow, a prompt's or an
+  image's refill) or landed on a tier. After a swap copies an expert from RAM, it returns that expert's place if it belongs to
   the swap arena or the swap took a place for the displaced expert.
   Nothing takes an expert a tier is still bringing in, whose place that refill reads: not a swap, not
   the K/V regrow, not a second refill of it. A refill whose event was not recorded (`reassign`,
   `issue_pending`) is proven by a drain of the stream instead; when that fails too the engine ends,
   and `issue_pending` latches the tier as well, as it does when an adaptive event on the main card
   cannot be recorded.
+- The file read-ahead worker issues hints for ranges the decode callback selected and reads nothing of
+  the residency table, which the main thread writes between windows (`advise_cpu`, `AdviseWorker`).
+- An unproven copy or wait ends the engine on the VRAM and the image paths too: a wait that fails after a
+  failed copy into a RAM home (`experts_to_homes`), a failed device-wide wait at the start of the VRAM
+  command and of the image encoder, and any failed registration, copy or wait of the VRAM command's
+  refill. That refill claims one expert and one slot once, and publishes its residency only once its
+  copies are proven (`vram_command`). The VRAM and SLEEP/WAKE dispatch and the image encoder answer
+  `ERR fatal:` when the runtime is untrusted.
 - The preservation of experts on the tiers is one walk with a CPU test
   (serve/expert_residency.hpp, tests/program/expert_residency_test.cpp): tier order, leftovers,
   the bounded wait for a failing tier's copies, and no forgotten copy outside a caller's
@@ -143,14 +151,19 @@ work and the residency work.
   embeddings byte-identical; 16 churn rounds (deep prompt, image, text) all answered right; three
   fault injections - a publish failing at a prompt loan, a K/V landing failing after one copy was
   queued, a table sync failing mid-reply - each a clean refusal or a fatal exit with no token
-  served after it, then a fresh engine. Decode windows unchanged on the deterministic fixture.
+  served after it, then a fresh engine. Decode windows unchanged on the deterministic fixture. With one
+  GPU and an elastic cache: a VRAM shrink and regrow (10,851 to 10,057 to 10,714 slots; 2,238 experts
+  moved to RAM homes, 654 released) with ten probes identical before and after, and four more fault
+  injections (a RAM-home copy with its cleanup wait, the encoder's and the VRAM command's device-wide
+  wait, a refill copy), each a fatal exit and a fresh engine on the next request.
 - **Open:** the walk's failure drain has a deadline that was never reached in validation; the
   batch turn's K/V work runs before the engine's busy mark, so a hang there is bounded only by
   the server (older than this change).
 - **Upstream:** candidates, each a small adaptation to upstream's layout. The publish is the
   first to propose: upstream's `res_upload` returns nothing, so none of its call sites can see
   a failed copy, and its verifier sync is a warning. It needs the fatal channel with it
-  (patch 8), which upstream lacks on both sides. The walk depends on patches 1 and 3. The
+  (patch 8), which upstream lacks on both sides. The read-ahead worker is upstream's shape as well
+  (it calls back into the source from its thread). The walk depends on patches 1 and 3. The
   pending-event item sits on paths that the zero-RAM configuration does not reach:
   code-verified only.
 
