@@ -448,6 +448,13 @@ private:
     int32_t loan_plan(int64_t live, int64_t& chunk);
     void relend();
     bool home_given_up(int64_t live, std::string& e);
+    /// Each expert of `give` is copied from its live cache slot `slots[k]` into a RAM home: 1 once committed; 0
+    /// refused, nothing taken; -1 a copy or its wait failed, nothing committed.
+    int experts_to_homes(const std::vector<std::pair<int32_t, int32_t>>& give, const std::vector<int32_t>& slots,
+                         std::string& e);
+    /// The experts hold their slots again: their homes are given up and the regions of their loan (from `from`
+    /// on) returned.  The bytes returned.
+    uint64_t homes_release(const std::vector<std::pair<int32_t, int32_t>>& experts, uint64_t from);
     bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr) override;
     int64_t cache_floor_slots();
     int64_t kv_ceiling();

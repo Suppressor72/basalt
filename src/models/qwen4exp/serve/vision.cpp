@@ -217,11 +217,16 @@ void QfnRuntime::enc_command(const std::string& cmd) {
         basalt::log::info("basalt serve", "image encoder: %lld KV cells given back for %lld cache slots",
                      (long long) kv_given, (long long) k);
     const int32_t first = (int32_t) (p.cache->slots() - k);
+    std::vector<std::pair<int32_t, int32_t>> homed;   // the displaced experts in RAM homes, until their slots are refilled
+    uint64_t homed_from = 0;                          // where their regions start in the place space
     // preserve the experts the arena takes, BEFORE the loan clears their residency: the slots become the
     // encoder's workspace, so each expert needs a copy that survives the encode - the preservation walk the
     // elastic KV and a prompt loan use too (expert_residency.hpp), fastest tier first. Only here does a tier
     // whose spares are out forget copies (the device is synced, no slot decodes). Already-tier-held and RAM-home
-    // experts skip. A copy failure drains the tier before the refusal (copies may still be reading the
+    // experts skip. What no tier takes is copied from its slot into a RAM home for the length of the loan
+    // (a tier with no spare slots takes nothing, and the arena may reach past the RAM-backed slots); a take
+    // the RAM cannot hold refuses, a RAM copy that is not proven complete ends the engine.
+    // A tier landing's copy failure drains the tier before the refusal (copies may still be reading the
     // main-card slots); landings earlier tiers committed stay (duplicates, harmless). Unlike a prompt loan's
     // warn-and-mmap, an image whose preservation runs out REFUSES: images are rare, and the mmap refill
     // it would accept stalls text service behind a multi-GiB restore. Boots without exclusive tiers keep
@@ -260,12 +265,33 @@ void QfnRuntime::enc_command(const std::string& cmd) {
                          (long long) (wanted - lend_out.size()), (long long) wanted,
                          std::chrono::duration<double, std::milli>(Clock::now() - t_pv0).count());
         if (!lend_out.empty()) {
-            basalt::log::error("basalt serve", "image encoder: refused, %lld of %lld displaced experts have no "
-                               "tier landing and no RAM home",
-                         (long long) lend_out.size(), (long long) wanted);
-            reply_err(std::to_string(lend_out.size()) + " of " + std::to_string(wanted) +
-                      " experts the image displaces have no tier preservation and no RAM home", true);
-            return;
+            std::vector<std::pair<int32_t, int32_t>> give;
+            std::vector<int32_t> slots;
+            uint64_t bytes = 0;
+            give.reserve(lend_out.size());
+            slots.reserve(lend_out.size());
+            for (const int32_t i : lend_out) {
+                const int64_t layer = i / g.n_expert;
+                give.emplace_back((int32_t) layer, (int32_t) (i % g.n_expert));
+                slots.push_back(host_res[(size_t) i]);
+                bytes += basalt::kernels::cpu::expert_layout().blob_bytes(layer);
+            }
+            const auto t_home = Clock::now();
+            homed_from = src.homes_end();
+            const int taken = experts_to_homes(give, slots, e);
+            // like a refill the syncs did not prove: the copies' end is unknown, and the engine ends on it
+            if (taken < 0) { reply_fatal("copying the experts the image displaces into RAM failed: " + e); return; }
+            if (taken == 0) {
+                basalt::log::error("basalt serve", "image encoder: refused, %lld of %lld displaced experts could not be "
+                                   "given a RAM home: %s", (long long) give.size(), (long long) wanted, e.c_str());
+                reply_err("preserving the experts the image displaces failed: " + e, true);
+                return;
+            }
+            homed = std::move(give);
+            basalt::log::warn("basalt serve", "image preserve: %lld of %lld displaced experts copied from the cache "
+                             "into RAM homes (%.0f MiB) in %.0f ms", (long long) homed.size(), (long long) wanted,
+                             (double) bytes / 1048576.0,
+                             std::chrono::duration<double, std::milli>(Clock::now() - t_home).count());
         }
     }
     for (int64_t l = p.lb; l < p.le; ++l)
@@ -338,6 +364,13 @@ void QfnRuntime::enc_command(const std::string& cmd) {
         if (!p.cache->sync_queued(e))
             { reply_fatal("the host refills of the lent slots did not complete: " + e); return; }
         for (const auto& [i, slot] : p.lent) host_res[(size_t) i] = slot;   // proven complete, all of them
+        if (!homed.empty()) {   // the host refills have read the homes: their RAM goes back
+            const auto t_rel = Clock::now();
+            const uint64_t freed = homes_release(homed, homed_from);
+            basalt::log::info("basalt serve", "image preserve: %zu RAM homes given back, %.0f MiB returned in %.0f ms",
+                              homed.size(), (double) freed / 1048576.0,
+                              std::chrono::duration<double, std::milli>(Clock::now() - t_rel).count());
+        }
     }
     const int64_t n_lent = (int64_t) p.lent.size();
     p.lent.clear();

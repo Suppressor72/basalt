@@ -55,29 +55,46 @@ bool QfnRuntime::home_given_up(int64_t live, std::string& e) {
         }
     }
     if (give.empty()) return true;
+    if (experts_to_homes(give, slots, e) != 1) return false;
+    basalt::log::info("basalt serve", "VRAM: %zu experts moved from the cache to RAM (%.0f MiB held)", give.size(),
+                 (double) src.homes_bytes() / 1048576.0);
+    return true;
+}
+
+// Each expert of `give` is copied from its live cache slot `slots[k]` into a RAM home, and reads from there from
+// the commit on like the compact copy's.  1: committed.  0: refused, nothing taken (the RAM above the floor cannot
+// hold them, a swap is in flight).  -1: a copy or its wait failed; nothing is committed, and the regions go only
+// once the device is proven drained - a wait that fails proves nothing.
+int QfnRuntime::experts_to_homes(const std::vector<std::pair<int32_t, int32_t>>& give, const std::vector<int32_t>& slots,
+                                 std::string& e) {
     std::vector<uint8_t*> dst;
-    if (!src.homes_take(give, e, dst)) return false;
+    if (!src.homes_take(give, e, dst)) return 0;
+    const auto fail = [&]() {
+        const bool drained = cudaDeviceSynchronize() == cudaSuccess;   // queued copies stop before their regions go
+        (void) cudaGetLastError();
+        if (drained) src.homes_abort();
+        return -1;
+    };
     for (size_t k = 0; k < give.size(); ++k) {
         const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(give[k].first);
         if (cudaMemcpyAsync(dst[k], xcache.device_slot(slots[k]), bytes, cudaMemcpyDeviceToHost, 0) != cudaSuccess) {
             e = std::string("copying an expert to RAM failed: ") + cudaGetErrorString(cudaGetLastError());
-            (void) cudaDeviceSynchronize();   // queued copies stop writing before their regions are freed
-            (void) cudaGetLastError();
-            src.homes_abort();
-            return false;
+            return fail();
         }
     }
     if (cudaDeviceSynchronize() != cudaSuccess) {
         e = std::string("copying the experts to RAM failed: ") + cudaGetErrorString(cudaGetLastError());
-        (void) cudaDeviceSynchronize();
-        (void) cudaGetLastError();
-        src.homes_abort();
-        return false;
+        return fail();
     }
     src.homes_commit();
-    basalt::log::info("basalt serve", "VRAM: %zu experts moved from the cache to RAM (%.0f MiB held)", give.size(),
-                 (double) src.homes_bytes() / 1048576.0);
-    return true;
+    return 1;
+}
+
+// The experts hold their slots again: their homes are given up and the regions of their loan (from `from` on)
+// returned; earlier regions stay.  The bytes returned.
+uint64_t QfnRuntime::homes_release(const std::vector<std::pair<int32_t, int32_t>>& experts, uint64_t from) {
+    for (const auto& [l, ex] : experts) (void) src.home_release(l, ex);
+    return src.homes_reclaim(from);
 }
 
 // `for_sleep` (SLEEP and WAKE): the cache goes to its smallest size and comes back to the same placement, with no

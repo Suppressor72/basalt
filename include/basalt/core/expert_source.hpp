@@ -372,23 +372,28 @@ public:
     /// `skip(l, e)` names experts a GPU holds.  Returns the bytes added (0: nothing done); `count` gets the experts.
     uint64_t top_up(const std::vector<std::pair<int32_t, int32_t>>& rank,
                     const std::function<bool(int32_t, int32_t)>& skip, bool pin, int64_t& count);
-    // ---- RAM homes for the experts a shrinking VRAM cache gives up (--vram-elastic in the resident mode).  The
-    // caller asks for homes (`homes_take`: one region, refused with `err` when the RAM budget cannot hold it), copies
+    // ---- RAM homes for the experts a shrinking VRAM cache or an image's loan gives up (--vram-elastic in the
+    // resident mode; the image encoder under exclusive tiers).  The caller asks for homes (`homes_take`: one
+    // region, refused with `err` when the RAM budget cannot hold it), copies
     // each expert from its slot into `dst[k]`, waits for the copies, and calls `homes_commit`: the experts are then
-    // read from RAM like the compact copy's.  `homes_abort` drops an uncommitted take.  When an expert goes back
+    // read from RAM like the compact copy's.  `homes_abort` drops an uncommitted take and returns its regions.
+    // When an expert goes back
     // into a slot, `home_release` frees its place (false when its copy is not in a home region); `homes_reclaim`
-    // returns the regions no expert uses to the OS.  Only on the main thread between requests, with no swap in flight
+    // returns the regions no expert uses to the OS (only those from offset `from` on: a loan's own, with `homes_end`
+    // noted before its take).  Only on the main thread between requests, with no swap in flight
     // and no pool, keep-alive or read-ahead thread reading `blob()`; the place space only grows (a freed region's
     // places are not reused).
     bool homes_take(const std::vector<std::pair<int32_t, int32_t>>& experts, std::string& err, std::vector<uint8_t*>& dst);
     void homes_commit();
     void homes_abort();
     bool home_release(int64_t layer, int64_t expert);
-    uint64_t homes_reclaim();
+    uint64_t homes_reclaim(uint64_t from = 0);
     /// Moves the experts still in homes into fresh regions and frees the old ones (net bytes freed; 0 when it would
     /// free less than a region or the RAM cannot take the copy).  Only with no exchange in flight.
     uint64_t homes_compact();
     uint64_t homes_bytes() const;
+    /// The offset the next take's regions start at.
+    uint64_t homes_end() const { return homes_next_; }
     /// RAM above the reserve that a take leaves free (the engine's later allocations).
     void set_homes_reserve(uint64_t bytes) { homes_reserve_ = bytes; }
     /// The shape of the file cache the experts left in the file read through: the top-up leaves its floor free.
@@ -462,6 +467,7 @@ private:
     FileCache file_cache_;
     bool exchange_live() const;   // a staged exchange's buffer is still read in place of a slot
     uint64_t homes_next_ = 0;   // the next region's base (0: none yet)
+    uint64_t homes_take_from_ = 0;   // where the last take's regions start: an abort returns only those
     std::vector<std::pair<size_t, uint64_t>> homes_pending_;   // (expert index, place) of an uncommitted take
     uint64_t homes_start() const { return complement_bytes_ + top_bytes_; }
     /// The host address of a blob of `bytes` at offset `off` (either region), or nullptr.

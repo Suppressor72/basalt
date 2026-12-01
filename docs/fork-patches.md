@@ -103,6 +103,9 @@ The four engine flags this fork adds (`--peer-device`, `--peer-cold-tail`, `--pe
 - **Upstream:** the wrapper slice is merged (PR #576). Preserve-before-lend and duplicate
   reclamation depend on patches 1 and 3: fork-only as they stand. The walk itself is shared
   with the elastic KV and the prompt loans (patch 3).
+- **Leftovers of the tier walk:** what no tier could take (a tier opens no spare slots with
+  one tier card) keeps a RAM home for the length of the loan (`QfnRuntime::experts_to_homes`,
+  fork-only); never the file.
 
 ## 7. Engine correctness fixes
 These change no policy; each closes a path that could serve stale bytes as an expert or keep

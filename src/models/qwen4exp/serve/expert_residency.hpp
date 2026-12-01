@@ -4,7 +4,8 @@
 // The elastic KV, a prompt loan and the image encoder each take slots of the main card's expert cache. With no RAM
 // copy of the experts a slot may hold its expert's only copy, so the taker gives each a home in a tier's spare slot
 // before the slots are its: the tiers in the order of their links, the fastest first. The walk over the tiers is
-// here, once; what a taker does with an expert no tier had room for stays with it (the file, a warning, a refusal).
+// here, once; what a taker does with an expert no tier had room for stays with it (RAM homes, the file, a warning,
+// a refusal).
 // Nothing here touches a device: a taker hands over its tiers through four operations, so a test's model of a tier
 // walks the same code as the engine's.
 #pragma once
@@ -21,7 +22,7 @@ namespace basalt::models::qwen4exp::serve {
 
 /// How a preservation ended.
 enum class Preserve {
-    done,    ///< every copy the walk queued is proven complete: the slots are the caller's to take
+    done,    ///< every copy the walk queued is proven complete: the slots are the caller's to take; `want` keeps what no tier had room for
     failed,  ///< a tier could not copy, and what it had queued has been waited for: the slots are intact, the caller decides
     stuck,   ///< a tier's queued copies did not finish, or its wait failed: the runtime cannot be trusted (`untrusted` is set)
 };

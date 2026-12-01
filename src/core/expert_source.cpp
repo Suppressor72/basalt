@@ -495,6 +495,7 @@ void FileExpertSource::close() {
     homes_.clear();
     homes_pending_.clear();
     homes_next_ = 0;
+    homes_take_from_ = 0;
     top_arena_ = nullptr;
     top_device_ = nullptr;
     top_bytes_ = top_locked_ = 0;
@@ -1233,6 +1234,7 @@ bool FileExpertSource::homes_take(const std::vector<std::pair<int32_t, int32_t>>
         total += layer_blob_bytes_[(size_t) l];
     }
     if (total == 0) return true;
+    homes_take_from_ = std::max(homes_next_, homes_start());   // an abort returns this take's regions only
     // the RAM left over keeps the homes reserve free above the reserve (what the guard stops a request at)
     const uint64_t budget = basalt::platform::ram_budget();
     if (total > budget || homes_reserve_ > budget - total) {
@@ -1300,8 +1302,9 @@ void FileExpertSource::homes_commit() {
 }
 
 void FileExpertSource::homes_abort() {
+    if (homes_pending_.empty()) return;
     homes_pending_.clear();
-    (void) homes_reclaim();
+    (void) homes_reclaim(homes_take_from_);
 }
 
 bool FileExpertSource::home_release(int64_t layer, int64_t expert) {
@@ -1315,10 +1318,11 @@ bool FileExpertSource::home_release(int64_t layer, int64_t expert) {
     return true;
 }
 
-uint64_t FileExpertSource::homes_reclaim() {
+uint64_t FileExpertSource::homes_reclaim(uint64_t from) {
     uint64_t freed = 0;
     for (size_t k = homes_.size(); k-- > 0;) {
         const detail::HomeRegion r = homes_[k];
+        if (r.base < from) continue;
         if (detail::home_region_used(r, complement_offsets_)) continue;
         bool pending = false;
         for (const auto& p : homes_pending_) pending = pending || (p.second >= r.base && p.second - r.base < r.bytes);

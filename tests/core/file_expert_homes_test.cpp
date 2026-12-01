@@ -1,6 +1,6 @@
 // RAM homes of the resident expert copy (--vram-elastic): taking, releasing, reclaiming and compacting them after an
-// adaptive swap has happened, the refusals while an exchange is in flight, and the RAM reserve.  A synthetic expert
-// file and a small GPU expert cache; needs a CUDA device (exits 77 without one).
+// adaptive swap has happened, the refusals while an exchange is in flight, the RAM reserve, and a loan's whole cycle.  A
+// synthetic expert file and a small GPU expert cache; needs a CUDA device (exits 77 without one).
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/ggml/ggml.h"
@@ -139,6 +139,50 @@ int run() {
     require(src.homes_take({{0, 2}}, err, none), "take after the reserve is lifted: " + err);
     src.homes_abort();
     require(src.homes_bytes() == before && !src.has_resident(0, 2), "an aborted take left a region or a place");
+
+    // a loan's cycle (an image's arena): experts that have no RAM copy take homes, and give every one back once
+    // their slots are refilled - the loan's own regions returned whole, an earlier loan's left alone (by its
+    // release and by an abort), no spare place left behind
+    const int64_t places = src.spares_free();
+    const uint64_t before_loan = src.homes_bytes();
+    const std::vector<std::pair<int32_t, int32_t>> earlier = {{0, 5}, {1, 7}};
+    const std::vector<std::pair<int32_t, int32_t>> loan = {{1, 13}, {0, 2}, {1, 12}};
+    for (const auto& [l, e] : earlier) require(!src.has_resident(l, e), "an earlier loaned expert already had a home");
+    for (const auto& [l, e] : loan) require(!src.has_resident(l, e), "a loaned expert already had a home");
+    require(!src.has_resident(1, 14), "the expert of the aborted take already had a home");
+    std::vector<uint8_t*> earlier_room;
+    require(src.homes_take(earlier, err, earlier_room) && earlier_room.size() == earlier.size(), "an earlier loan's take: " + err);
+    src.homes_commit();
+    for (const auto& [l, e] : earlier) require(src.home_release(l, e), "an earlier loaned expert was not released");
+    require(src.homes_bytes() == before_loan + earlier.size() * blob, "the earlier loan's region is still held");
+
+    // an aborted take gives back exactly what it took: the earlier loan's empty region stays
+    const int64_t places_at_abort = src.spares_free();
+    const uint64_t held_at_abort = src.homes_bytes();
+    std::vector<uint8_t*> room;
+    require(src.homes_take({{1, 14}}, err, room) && room.size() == 1, "a take to abort: " + err);
+    src.homes_abort();
+    require(src.homes_bytes() == held_at_abort && src.spares_free() == places_at_abort,
+            "an aborted take did not give back exactly what it took");
+    require(!src.has_resident(1, 14), "an aborted expert still has a place");
+
+    const uint64_t from = src.homes_end();
+    require(src.homes_take(loan, err, room) && room.size() == loan.size(), "a loan's take: " + err);
+    for (size_t k = 0; k < loan.size(); ++k)
+        std::copy(src.blob(loan[k].first, loan[k].second), src.blob(loan[k].first, loan[k].second) + blob, room[k]);
+    src.homes_commit();
+    for (size_t k = 0; k < loan.size(); ++k)
+        require(src.has_resident(loan[k].first, loan[k].second) && src.blob(loan[k].first, loan[k].second) == room[k],
+                "a loaned expert does not read its home");
+    for (const auto& [l, e] : loan) require(src.home_release(l, e), "a loaned expert was not released");
+    const uint64_t loaned = src.homes_reclaim(from);
+    require(loaned == loan.size() * blob && src.homes_bytes() == before_loan + earlier.size() * blob,
+            "a loan's reclaim returned more or less than its own region");
+    require(src.homes_reclaim() == earlier.size() * blob && src.homes_bytes() == before_loan,
+            "the earlier loan's region was not returned");
+    require(src.spares_free() == places, "released homes left spare places behind");
+    for (const auto& [l, e] : loan) require(!src.has_resident(l, e), "a released loaned expert still has a place");
+    for (const auto& [l, e] : earlier) require(!src.has_resident(l, e), "a released earlier expert still has a place");
     return 0;
 }
 

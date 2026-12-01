@@ -117,7 +117,8 @@ Reclamation is LAZY, at the moment a preservation landing needs spares and the t
 free list is empty: scan the tier's residency for duplicates (tier holds it AND the main
 card holds it), forget them (res_ = -1, slot rejoins free_), and retry the landing.
 Refusal (D5) happens only when free spares PLUS reclaimable duplicates cannot cover the
-need. The scan is a table walk - microseconds against a multi-hundred-ms landing batch.
+need. The leftovers of the walk take RAM homes (below): refusal happens only when the RAM
+above the floor cannot hold those either. The scan is a table walk - microseconds against a multi-hundred-ms landing batch.
 
 Safety (learned the hard way - two caught bugs): reclamation runs ONLY inside the
 encoder's enc_command, whose entry drains everything (apply_pending, xq_drain,
@@ -128,13 +129,20 @@ holds it, and the KV/prompt landing sites run beside streaming slots, so they ne
 reclaim). The API boundary requires the caller's FULL destruction set as the protect
 list. Slot capacity is per layer: the landing checks a free slot's capacity against the
 incoming expert's blob before copying (a reclaimed small slot must not take a large
-expert - it would overrun its neighbor). Capacity policy: an image whose preservation
-cannot land REFUSES (never the mmap fallback the original design text below prescribed -
-superseded by plan D5 after the 0.2 measurements). Bound: spares + reclaimable
-duplicates cover any preservation need while the main cache exists - refusal stays
-structurally unreachable under exclusive full coverage (the ~6.4K tier-2 spares hold
+expert - it would overrun its neighbor). Capacity policy: an image whose displaced experts cannot
+all be kept somewhere REFUSES (never the mmap fallback the original design text below prescribed -
+superseded by plan D5 after the 0.2 measurements). Under exclusive full coverage spares +
+reclaimable duplicates cover any preservation need while the main cache exists, so tier
+capacity alone never refuses (the ~6.4K tier-2 spares hold
 duplicates in steady state; the landing capacity-check may strand an oversize expert
-on a small-slot-only tier, which falls back to the next tier or the D5 refusal).
+on a small-slot-only tier, which falls back to the next tier or a RAM home).
+What the walk leaves over goes to RAM homes: each is copied from
+its slot into a home for the length of the loan (the `--vram-elastic` homes) and read back
+into its slot with the refill. The leftovers are few under full coverage (an oversize expert
+on a small-slot-only tier) and every expert the arena takes past the RAM-backed slots where a
+tier opens no spare slots (one tier card: the adaptive swaps leave main-only experts there).
+A take that fails (the RAM above the floor cannot hold them) refuses; a RAM copy or wait
+that fails ends the engine.
 
 Validation (3.2's job): the churn soak asserts THIS invariant - per-tier free-slot and
 duplicate-count trajectories stay bounded, the deliberate near-exhaustion test drives
@@ -148,6 +156,15 @@ spares toward zero and must show reclamation (not refusal) with text service unb
   and the ~1-11 GiB synchronous mmap restore an accepted image would run (measured 0.2:
   1,860 ms refill / 1.13 GiB file reads for ONE 1024px image at 59% cache warmth) stalls text
   service behind it. Not a mirror — a deliberate asymmetry.
+- RAM homes for what the tier walk leaves over (few under full coverage; every expert past
+  the RAM-backed slots where a tier opens no spare slots, as with one tier card - the
+  adaptive swaps leave main-only experts there): `QfnRuntime::experts_to_homes` copies each
+  from its live slot into a home before the loan (`FileExpertSource::homes_take` /
+  `homes_commit`, the elastic VRAM's machinery), the refill reads it back, and
+  `homes_release` gives the places up and returns the loan's regions in the same call - RAM
+  held only while the image is encoded, never the file. A take that fails refuses like a
+  failed landing; any error in a RAM copy or its wait ends the engine, like an unproven
+  refill.
 - Enqueue-failure handling (plan 1.2a): the failing tier's landing stream is DRAINED
   (PeerExperts::read_wait — the same stream exclusive_land_from_main enqueues on) before the
   refusal; landings earlier tiers already committed stay published (harmless duplicates).
