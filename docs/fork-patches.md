@@ -42,6 +42,10 @@ The four engine flags this fork adds (`--peer-device`, `--peer-cold-tail`, `--pe
 - **Where:** `src/core/peer_experts.cpp`, `src/models/qwen4exp/load/resident_plan.cpp`,
   `src/models/qwen4exp/serve/{tiers,kv,prompt}.cpp`, and the check in
   `src/models/qwen4exp/cli/options.cpp` by which upstream refuses a second tier.
+- **Read-ahead:** the decode path queues file read-ahead for the experts the plan assigns to the CPU
+  (`read_ahead_ids`, `src/models/qwen4exp/decode/read_ahead.hpp`, once every entry knows where it runs); the
+  expert source skips the copies it holds in RAM. It used to queue every routed id that the main card and the
+  first tier did not hold, which with further tiers asked for the file copy of experts a further tier serves.
 - **Upstream:** fork-only so far. Upstream refuses `--peer-exclusive` with more than one peer card
   ("--peer-exclusive runs with one peer card").
 - **Open:** entangled with 3 and 4; no separable slice identified.

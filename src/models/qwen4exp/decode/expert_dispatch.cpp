@@ -13,6 +13,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+#include "read_ahead.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <atomic>
@@ -37,19 +38,10 @@ namespace basalt::core {
 
 // ================================ THE ADAPTER ================================
 
-// Read-ahead for what the CPU tier may read from the file: every routed id that no GPU holds.
-static void advise_routed(ExpertDispatch& d, const int32_t* ids, int64_t n) {
+// Queue file read-ahead for the entries the CPU computes; the source skips the copies it holds in RAM.
+static void advise_routed(ExpertDispatch& d, const int32_t* ids, const int32_t* kind, int64_t n) {
     int32_t want[128];
-    int64_t m = 0;
-    for (int64_t i = 0; i < n && m < 128; ++i) {
-        const int32_t e = ids[i];
-        if (e < 0 || e >= d.n_expert) continue;
-        if (d.host_res != nullptr && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;
-        if (d.peer != nullptr && d.peer->has(d.layers, e)) continue;
-        bool seen = false;
-        for (int64_t j = 0; j < m && !seen; ++j) seen = want[j] == e;
-        if (!seen) want[m++] = e;
-    }
+    const int64_t m = read_ahead_ids(ids, kind, n, want, 128);
     if (m > 0) d.src->advise_cpu(d.layers, want, m);
 }
 
@@ -110,7 +102,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // ---- the GPU's share, decided and published FIRST so the GPU starts while the CPU works.  Distinct experts in
     // routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
-    if (n <= kMaxWindowEntries) advise_routed(d, ids, n);
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     // the device planned the layer; only its CPU entries are the pool's
     const bool ext = d.plan != nullptr && d.plan->ext_kind != nullptr && n <= kMaxWindowEntries;
@@ -201,6 +192,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
         }
     }
+    if (n <= kMaxWindowEntries) advise_routed(d, ids, kind, n);
     if (d.peer != nullptr && !ext) {         // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
         if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, out)) {
