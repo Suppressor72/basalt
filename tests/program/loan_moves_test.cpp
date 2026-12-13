@@ -1,10 +1,9 @@
 // tests/program/loan_moves_test.cpp - a prompt loan's table work: the re-lend split and the routed experts' trades.
 // The lend sequence runs on a model of the cache (each slot holds an expert's bytes or a loan's buffers) through the
 // same helpers the engine calls: no trade reads a slot of a loan still out, and every table entry names a slot that
-// holds its expert, also after a move that gives up partway.
+// holds its expert.
 #include "loan_moves.hpp"
 
-#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <utility>
@@ -65,6 +64,27 @@ bool table_true(const Cache& c) {
     return true;
 }
 
+struct FakeLoanEvents {
+    std::vector<LoanEvent> batches;
+    bool error = false;
+    int joins = 0;
+    size_t queries = 0;
+
+    bool failed() const { return error; }
+    LoanEvent query(size_t batch) {
+        ++queries;
+        if (batch >= batches.size()) return LoanEvent::Pending;
+        const LoanEvent status = batches[batch];
+        if (status == LoanEvent::Failed) error = true;
+        return status;
+    }
+    void join() {
+        ++joins;
+        for (LoanEvent& status : batches)
+            if (status == LoanEvent::Pending) status = LoanEvent::Landed;
+    }
+};
+
 struct Outcome {
     bool reads_lent_slot = false;   // a trade copied from a slot of the loan still out
     bool table_ok = true;           // after the trades and the new loan
@@ -86,7 +106,6 @@ Outcome relend(Cache c, int64_t first1, int64_t first2, bool mask) {
         out[(size_t) i] = 1;
         lent_slot[(size_t) s] = 1;
     }
-    std::vector<IssuedTrade> issued;
     for (int32_t l = 0; l < c.layers; ++l) {
         const size_t at = (size_t) l * (size_t) c.n;
         std::vector<RoutedTrade> tr;
@@ -103,59 +122,15 @@ Outcome relend(Cache c, int64_t first1, int64_t first2, bool mask) {
                 o.reads_lent_slot = true;
             }
             c.bytes[(size_t) t.to] = t.from_ram ? hot : c.bytes[(size_t) t.from];
-            issued.push_back({l, t});
+            c.slot[(size_t) hot] = t.to;
+            c.slot[(size_t) cold] = t.from;
             ++o.trades;
         }
     }
-    settle_trades(c.slot.data(), c.n, issued, true, -1);   // every copy landed
     const std::vector<LentEntry> lent2 = lend_from(c, first2);
     o.table_ok = table_true(c);
     refill(c, lent2);
     o.refill_ok = table_true(c);
-    return o;
-}
-
-constexpr int32_t kTorn = -3;   // a slot a copy was landing in when the move gave up: neither expert's bytes
-
-struct GiveUp {
-    bool table_ok = true;   // after settle_trades, every entry names a slot that holds its expert
-    bool rest_kept = true;  // and only the issued trades' cold experts changed (to a miss)
-    bool old_ok = true;     // the same truth test after the old per-copy writes (hot to `to`, cold to `from`)
-    int64_t trades = 0, issued = 0;
-};
-
-// A move before the KV takes the slots from `first` on that gives up after `issue` of its trades, the tail still
-// live (a copy that would not start, a RAM copy gone, or a failed stream sync with every trade issued).  Each issued
-// copy landed, never ran, or was torn.
-GiveUp give_up(Cache c, int64_t first, int64_t issue) {
-    GiveUp o;
-    std::vector<IssuedTrade> issued;
-    for (int32_t l = 0; l < c.layers; ++l) {
-        const size_t at = (size_t) l * (size_t) c.n;
-        std::vector<RoutedTrade> tr;
-        plan_routed_trades(c.use.data() + at, c.slot.data() + at, c.in_ram.data() + at, nullptr, c.n, first, tr);
-        for (const RoutedTrade& t : tr) {
-            ++o.trades;
-            if ((int64_t) issued.size() >= issue) continue;
-            issued.push_back({l, t});
-            const int64_t fate = below(3);
-            if (fate == 0) c.bytes[(size_t) t.to] = (int32_t) at + t.hot;   // landed
-            else if (fate == 2) c.bytes[(size_t) t.to] = kTorn;            // torn; 1: never ran
-        }
-    }
-    o.issued = (int64_t) issued.size();
-    Cache old = c;
-    for (const IssuedTrade& x : issued) {
-        const size_t at = (size_t) x.layer * (size_t) c.n;
-        old.slot[at + (size_t) x.t.hot] = x.t.to;
-        old.slot[at + (size_t) x.t.cold] = x.t.from;
-    }
-    o.old_ok = table_true(old);
-    std::vector<int32_t> want = c.slot;
-    for (const IssuedTrade& x : issued) want[(size_t) x.layer * (size_t) c.n + (size_t) x.t.cold] = -1;
-    settle_trades(c.slot.data(), c.n, issued, false, -1);
-    o.table_ok = table_true(c);
-    o.rest_kept = c.slot == want;
     return o;
 }
 
@@ -271,40 +246,79 @@ int main() {
         std::printf("loan_moves_test: %lld random re-lends, %lld moved experts from RAM, %lld broke without the mask\n",
                     (long long) cases, (long long) with_ram, (long long) old_bad);
     }
-    // settling: landed trades swap the two entries; a move given up turns only the cold ones into misses
+    // The return's order is based on the current prompt's histogram, with profile and expert ID breaking ties.
     {
-        int32_t table[2 * 4] = {0, 1, 9, 8, 2, 3, 7, 6};   // layer 0 then layer 1, slots 0-9 (the tail from 6)
-        const std::vector<IssuedTrade> issued = {{0, {2, 0, 9, 0, false}}, {1, {2, 1, 7, 3, false}}};
-        int32_t landed[8], lost[8];
-        std::copy(table, table + 8, landed);
-        std::copy(table, table + 8, lost);
-        settle_trades(landed, 4, issued, true, -1);
-        settle_trades(lost, 4, issued, false, -1);
-        const int32_t want_landed[8] = {9, 1, 0, 8, 2, 7, 3, 6}, want_lost[8] = {-1, 1, 9, 8, 2, -1, 7, 6};
-        CHECK(std::equal(landed, landed + 8, want_landed));
-        CHECK(std::equal(lost, lost + 8, want_lost));
-    }
-    // a move that gives up partway with the tail still live, random tables: every entry still names a slot holding its
-    // expert and nothing else changed; the old per-copy writes left false entries in every case with an issued trade
-    {
-        int64_t cases = 0, gave_up = 0, old_bad = 0;
-        const int32_t geo[3][3] = {{1, 16, 12}, {3, 32, 70}, {4, 64, 200}};
-        for (uint64_t seed = 1; seed <= 400; ++seed) {
-            g_rng = 1000003 * seed;
-            const int32_t* gm = geo[seed % 3];
-            const Cache c = random_cache(gm[0], gm[1], gm[2]);
-            const int64_t first = 1 + below(gm[2] - 1);
-            const GiveUp o = give_up(c, first, below(12));
-            CHECK(o.table_ok);
-            CHECK(o.rest_kept);
-            CHECK(o.issued == 0 || !o.old_ok);
-            ++cases;
-            gave_up += o.issued > 0;
-            old_bad += o.issued > 0 && !o.old_ok;
-        }
-        CHECK(gave_up > 100);   // most cases had trades issued before the failure
-        std::printf("loan_moves_test: %lld moves given up partway, %lld with issued trades, %lld false entries the old "
-                    "way\n", (long long) cases, (long long) gave_up, (long long) old_bad);
+        std::vector<LentEntry> ordered{{2, 12}, {4, 14}, {1, 11}, {0, 10}, {3, 13}};
+        order_loan_return(ordered, {0, 3, 3, 2}, {1, 3, 0, 2});
+        const std::vector<LentEntry> want{{2, 12}, {1, 11}, {3, 13}, {0, 10}, {4, 14}};
+        CHECK(ordered == want);
+
+        std::vector<LentEntry> lent;
+        constexpr int count = (int) (2 * kLoanReturnBatch + 2);
+        std::vector<int32_t> residency((size_t) count + 1, -1);
+        for (int32_t i = 0; i < count; ++i) lent.emplace_back(i, count - i);
+        order_loan_return(lent, {}, {});
+        CHECK(loan_return_batch_end(0, lent.size()) == kLoanReturnBatch);
+        CHECK(loan_return_batch_end(kLoanReturnBatch, lent.size()) == 2 * kLoanReturnBatch);
+        CHECK(loan_return_batch_end(2 * kLoanReturnBatch, lent.size()) == lent.size());
+        CHECK(loan_return_batch_end(lent.size(), lent.size()) == lent.size());
+        auto check_prefix = [&](size_t landed) {
+            for (size_t i = 0; i < lent.size(); ++i)
+                CHECK(residency[(size_t) lent[i].first] == (i < landed ? lent[i].second : -1));
+            CHECK(residency.back() == 0);
+        };
+        LoanReturnState state;
+        int uploads = 0;
+        auto upload = [&] { ++uploads; return true; };
+        auto begin = [&] {
+            residency.assign(residency.size(), -1);
+            residency.back() = 0;
+            uploads = 0;
+            state.begin(lent, residency.size());
+        };
+
+        begin();
+        FakeLoanEvents partial{{LoanEvent::Landed, LoanEvent::Pending, LoanEvent::Pending}};
+        CHECK(!state.finish(false, partial, residency, upload));
+        check_prefix(kLoanReturnBatch);
+        CHECK(state.active() && state.reserves(0) && state.reserves((size_t) count - 1));
+        CHECK(!state.reserves((size_t) count) && uploads == 1 && partial.joins == 0);
+        CHECK(!state.finish(false, partial, residency, upload) && uploads == 1);
+        // The next read must join before it can use the same slots.
+        CHECK(state.finish(true, partial, residency, upload) == lent.size());
+        check_prefix(lent.size());
+        CHECK(!state.active() && !state.reserves(0) && uploads == 2 && partial.joins == 1);
+
+        begin();
+        FakeLoanEvents failed{{LoanEvent::Landed, LoanEvent::Failed, LoanEvent::Pending}};
+        CHECK(state.finish(false, failed, residency, upload) == kLoanReturnBatch);
+        check_prefix(kLoanReturnBatch);
+        CHECK(!state.active() && state.protected_experts.empty() && uploads == 1);
+        CHECK(state.landed == 0 && state.published == 0 && failed.queries == 2 && failed.joins == 1);
+        CHECK(!state.finish(true, failed, residency, upload) && uploads == 1);
+
+        begin();
+        FakeLoanEvents partial_submit{{LoanEvent::Pending}, true};
+        CHECK(state.finish(false, partial_submit, residency, upload) == kLoanReturnBatch);
+        check_prefix(kLoanReturnBatch);
+        CHECK(partial_submit.joins == 1 && uploads == 1 && !state.active());
+
+        begin();
+        FakeLoanEvents retry{{LoanEvent::Landed, LoanEvent::Pending, LoanEvent::Pending}};
+        auto delayed_upload = [&] {
+            ++uploads;
+            check_prefix(uploads == 1 ? kLoanReturnBatch : lent.size());
+            return uploads > 1;
+        };
+        CHECK(state.finish(false, retry, residency, delayed_upload) == lent.size());
+        CHECK(uploads == 2 && retry.joins == 1 && !state.active() && state.protected_experts.empty());
+
+        begin();
+        FakeLoanEvents unavailable{{LoanEvent::Landed, LoanEvent::Failed, LoanEvent::Pending}};
+        auto reject_upload = [&] { ++uploads; return false; };
+        CHECK(state.finish(false, unavailable, residency, reject_upload) == kLoanReturnBatch);
+        check_prefix(kLoanReturnBatch);
+        CHECK(uploads == 2 && unavailable.joins == 1 && !state.active() && state.protected_experts.empty());
     }
     // own buffers: the read's bytes fit in free memory with the reserve left free after them, and the check never
     // wraps

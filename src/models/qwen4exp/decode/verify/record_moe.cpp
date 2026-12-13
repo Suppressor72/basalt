@@ -7,12 +7,15 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -46,14 +49,40 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     float* hit_out = v_.hit_out_;
     float* parts_out = v_.parts_;
     const auto& lay = basalt::kernels::cpu::expert_layout();
+    const bool v8_stq = lay.native && lay.has_per_expert(l) && v_.v8_descs_ != nullptr &&
+                        basalt::kernels::cpu::stq_pair_supported(lay.gu_type(l, 0));
+    const Exl3ExpertDesc* v8_layer_descs =
+        v8_stq ? (const Exl3ExpertDesc*) v_.v8_descs_ + (size_t) l * (size_t) g.n_expert : nullptr;
     // the VRAM groups now; the PCIe groups once the copy engine has landed them in staging.
     // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
     auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf) {
-        // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
+        // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down) or v8 per-expert STQ-PAIR1
         const auto& f = lay.fmt[(size_t) l];
+        if (v8_layer_descs != nullptr) {
+            PdlScope ps(pdl);
+            exl3_expert_grouped_v8_dev(f.n_embd, f.n_ff, v8_layer_descs, v_.ids_, gp, gs, gn, p_dst, p_tok, cap, cap,
+                                       (const float*) v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy);
+            return;
+        }
         const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
         native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                               v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy);
+    };
+    // the groups on tensor cores (kernels/moe_ffn.hpp; tile_type): every entry's bits are its own at any window size
+    // or company (expert_tile.cuh), so the same entry gives the same row on every path below
+    const int tty = v_.tile_type(l);
+    auto tiles = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, const int32_t* gd,
+                     const int32_t* gt, float* dst_buf) {
+        const auto& f = lay.fmt[(size_t) l];
+        basalt::kernels::moe::Experts ex;
+        ex.n_expert = (int) g.n_expert;
+        ex.hidden = (int) f.n_embd;
+        ex.ff = (int) f.n_ff;
+        ex.type = tty;
+        const basalt::kernels::moe::TilePlan tp{gp, gs, gn, gd, gt, n * (int) K};
+        uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
+        basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
+        basalt::kernels::moe::down_tile(ex, tp, h16, dst_buf, cs);
     };
     if (dm) {   // CUDA0's entries straight into their parts rows; the other tiers are read by the combine
         stamp(l, 19);
@@ -110,7 +139,11 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             cudaEventRecord(v_.lz_join_, v_.lz_s_);
             lz_open = true;
         }
-        if (glue_on) {
+        if (tty != 0) {   // MXFP8: CUDA0's groups (P->counts[0]) on the tiles, from the layer input's float rows
+            v_.landed_glue_ = false;
+            PdlScope ps(pdl, true);   // the route's kernel finishes before the first tile launch; the tile kernels chain by PDL (moe_tile.cu)
+            tiles(P->ptr, P->start, P->counts, P->dst, P->tok, parts_out);
+        } else if (glue_on) {
             DmGlueArgs ga;
             ga.ids = v_.ids_; ga.ptab = v_.dm_->ptab0 + l * g.n_expert;
             ga.n_tok = n; ga.k = (int) K; ga.n_expert = (int) g.n_expert;
@@ -128,32 +161,23 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                          (int) cap);
         } else {
             v_.landed_glue_ = false;
-            native_expert_grouped(L, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,
-                                  gx, v_.hit_scratch_, parts_out, cs);
-        }
-        // the staged share, once its copy is in staging
-        if (v_.dm_->stage_src != nullptr && (v_.batch_rec_ || v_.solo_stage_)) {
-            cudaStreamWaitEvent(cs, v_.dm_->st_join, 0);
-            PdlScope pst(false);
-            native_expert_grouped(L, P->sptr, P->sstart, P->scounts, P->sdst, P->stok, cap, cap, gx,
-                                  v_.hit_scratch_, parts_out, cs, kPcieGroupRows);
+            if (v8_layer_descs != nullptr) {
+                PdlScope ps(pdl);
+                exl3_expert_grouped_v8_dev(f.n_embd, f.n_ff, v8_layer_descs, v_.ids_, P->ptr, P->start, P->counts,
+                                           P->dst, P->tok, cap, cap, (const float*) gx, v_.hit_scratch_, parts_out, cs);
+            } else {
+                native_expert_grouped(L, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,
+                                      gx, v_.hit_scratch_, parts_out, cs);
+            }
         }
         stamp(l, 20);
         stamp(l, 21);
         stamp(l, 22);
     } else if (v_.ar_on()) {
         stamp(l, 19);
-        if (v_.tile_layer(l)) {   // every entry's bits are its own at any window size (expert_tile.cuh)
-            const auto& f = lay.fmt[(size_t) l];
-            basalt::kernels::moe::Experts ex;
-            ex.n_expert = (int) g.n_expert;
-            ex.hidden = (int) f.n_embd;
-            ex.ff = (int) f.n_ff;
-            const basalt::kernels::moe::TilePlan tp{p_ptr, p_start, p_counts, p_dst, p_tok, n * (int) K};
-            uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
-            PdlScope ps(pdl);   // after the plan's kernel; gate/up and down wait for their inputs (moe_tile.cu)
-            basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
-            basalt::kernels::moe::down_tile(ex, tp, h16, parts_out, cs);
+        if (tty != 0) {
+            PdlScope ps(pdl);   // after the plan's kernel; the tiles wait for their inputs (moe_tile.cu)
+            tiles(p_ptr, p_start, p_counts, p_dst, p_tok, parts_out);
         } else {
             grouped(p_ptr, p_start, p_counts, 0, parts_out);
         }
@@ -167,7 +191,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             copy_i32_from_mapped(pl, v_.m_plan_, v_.plan_i32_, cs);
         }
         stamp(l, 19);
-        grouped(p_ptr, p_start, p_counts, 0, hit_out);
+        if (tty != 0) tiles(p_ptr, p_start, p_counts, p_dst, p_tok, hit_out);
+        else grouped(p_ptr, p_start, p_counts, 0, hit_out);
         stamp(l, 20);
         if (v_.device_plan_) wait_flag_ge_or(v_.m_flagB_, ring, v_.skip_, cs);
         else wait_flag_ge(v_.m_flagB_, ring, cs);                 // the PCIe groups are planned
@@ -183,7 +208,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         stamp(l, 21);
         // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (none when the
         // share is 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-        grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRowsHost, hit_out);
+        if (tty != 0) tiles(p_ptr2, p_start2, p_counts + 2, p_dst, p_tok, hit_out);
+        else grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRowsHost, hit_out);
         stamp(l, 22);
         if (v_.device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
             wait_flag_ge_or(v_.m_flag_, ring, v_.skip_, cs);
@@ -219,12 +245,13 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
                             sh_read ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
-    } else if (n == 1 && l + 1 < v_.le_ && !cvec().covers(l) && dec_hc && K <= 16) {
-        // a one-token step: the next layer's first read forms it (flush_comb when that read does not apply it); a
+    } else if (n <= comb_columns(l + 1) && l + 1 < v_.le_ && !cvec().covers(l) && dec_hc && K <= 16) {
+        // a narrow window: the next layer's first read forms it (flush_comb when that read does not apply it); a
         // wide window keeps the kernel, whose work the read would repeat per token
         comb_def = true;
     } else if (n > 1) {   // one launch for the window's rows
         try {
+            PdlScope pc(pdl);   // after the experts' last kernel
             native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, cs);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
     } else
@@ -235,6 +262,12 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     }
     stamp(l, 24);
     return layer_tail(l);
+}
+
+// the widest window whose combine layer l's first read forms once a token: the FP8 read's stream route, else one token
+int Verifier::WindowRecorder::comb_columns(int64_t l) const {
+    const WeightRef* wd = l < g.n_layers ? LayerView(wt, l).get("hc_attn_down.weight") : nullptr;
+    return wd != nullptr && N == 2048 && basalt::kernels::hc_fp8_mix_has(wd->data) ? basalt::kernels::kHcFp8StreamColumns : 1;
 }
 
 void Verifier::WindowRecorder::flush_comb() {

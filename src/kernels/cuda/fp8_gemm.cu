@@ -6,6 +6,8 @@
 
 #include <cuda.h>
 
+#include <type_traits>
+
 namespace basalt::kernels {
 namespace fp8_tma {
 
@@ -112,6 +114,10 @@ struct LinearF32Output {
 using Thin = Fp8A8TmaMmaSchedule<32, 64, 128, 1, 2, 3, 2>;
 using Mid = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 3, 1>;
 using Bulk = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
+// Bulk with exactly 256 rows into FP32 (the hyper-connection down product): 64-token tiles on four consumer warps, two
+// CTAs a SM, a token tile's two row tiles launched next to each other (the second can find the activations in L2); the
+// same K order per output
+using Narrow = Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 2, Fp8MmaRaster::RowFast>;
 
 // Below compute capability 9.0 (tma_device()): the cp.async kernel on the TMA schedule's tile, warps and stages, its
 // consumer warps loading the stages themselves; the same fragments and sums.
@@ -136,7 +142,14 @@ void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
         launch_fp8_a8_tma_mma<Thin>(p, out, LinearIdentityEpilogue{}, s);
     else if (g.tokens <= 256)
         launch_fp8_a8_tma_mma<Mid>(p, out, LinearIdentityEpilogue{}, s);
-    else
+    else if constexpr (std::is_same_v<Output, LinearF32Output>) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        if (g.rows == 256)
+            launch_fp8_a8_tma_mma<Narrow>(p, out, LinearIdentityEpilogue{}, s);
+        else
+#endif
+            launch_fp8_a8_tma_mma<Bulk>(p, out, LinearIdentityEpilogue{}, s);
+    } else
         launch_fp8_a8_tma_mma<Bulk>(p, out, LinearIdentityEpilogue{}, s);
 }
 
