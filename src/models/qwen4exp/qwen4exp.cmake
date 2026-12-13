@@ -71,7 +71,7 @@ add_library(model_qwen4exp_kernels STATIC
 # src is added to its includes for the shared fp4_cvt.cuh.
 add_library(model_qwen4exp_prompt_attn STATIC src/models/qwen4exp/kernels/qsa_prompt_attn.cu
             src/models/qwen4exp/kernels/qsa_dec_attn.cu)
-set_target_properties(model_qwen4exp_prompt_attn PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+set_target_properties(model_qwen4exp_prompt_attn PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCHS_A}")   # 8.9: fp4_cvt byte-perm fallback (Ada port)
 target_include_directories(model_qwen4exp_prompt_attn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(model_qwen4exp_prompt_attn PUBLIC kernels kernels_cpu)
 # the peer window kernel on the tensor-core experts: the a-variant architecture, its E2M1 codes convert with cvt.rn.f16x2.e2m1x2
