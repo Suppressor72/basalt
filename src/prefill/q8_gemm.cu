@@ -757,6 +757,12 @@ __global__ __launch_bounds__(WT * WR * 32, MIN_BLOCKS) void gemm_ada_kernel(cons
             for (int mr = 0; mr < MR; ++mr) {
                 const int r = row0 + r_off + mr * 8;
                 if (r < seg.rows) {
+                    if (p.epi == (int) Epilogue::StoreBF16) {
+                        // the FP32 sums rounded once to BF16, two neighbours as one word (ld in BF16 elements)
+                        const __nv_bfloat162 b2 = __floats2bfloat162_rn(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                        *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<uint16_t*>(seg.dst) + (int64_t) tk * seg.ld + r) = b2;
+                        continue;
+                    }
                     float2* dst = reinterpret_cast<float2*>(orow + r);
                     if (p.epi == (int) Epilogue::Add) {
                         float2 v = *dst;

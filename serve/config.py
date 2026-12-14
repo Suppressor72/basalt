@@ -24,7 +24,7 @@ CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the confi
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
 ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
-    "gpu", "gpu-mode", "gpu-share", "vision", "vision-exe", "media-cache", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
+    "gpu", "gpu-mode", "gpu-share", "vision", "vision-exe", "media-cache", "max-running", "pool-weights", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
     "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "thinking-max-codeblocks", "answer-room", "temperature", "top-p", "top-k", "min-p",
     "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
@@ -309,6 +309,16 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
     for act in ap._actions:                                # a repeatable command-line option replaces the file's
         if isinstance(act, argparse._AppendAction) and getattr(a_cli, act.dest) != act.default:
             setattr(a, act.dest, getattr(a_cli, act.dest))
+    # A per-card list ("16,8", pool only) is kept aside for the replicas; everything else sees the largest count,
+    # which is also what the engine words carry until each replica swaps in its own (server.replica_configs).
+    a.max_running_cards = None
+    if isinstance(a.max_running, tuple):
+        a.max_running_cards = list(a.max_running)
+        a.max_running = max(a.max_running_cards)
+    # routing weights per pool card ("6,6,2"): the denominator the router fills by; engine slots stay max-running's
+    # a bare number ("6") is one count, not one per card: keep it as a one-element list so the pool shape rules below reject it by name
+    a.pool_weights_cards = list(a.pool_weights) if isinstance(a.pool_weights, tuple) else (
+        [a.pool_weights] if a.pool_weights is not None else None)
     # the engine takes it as its flag (a model of one slot has none and refuses it)
     if a.max_running:
         (cli_words if a_cli.max_running else file_words).extend(["--max-running", str(a.max_running)])
@@ -561,15 +571,22 @@ def image_url_host(text: str) -> str:
     return text.strip()
 
 
-def running_count(text: str) -> int:
-    """argparse type: a whole number of request slots, 1..RUNNING_MAX."""
-    try:
-        n = int(text)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"expected a whole number 1..{RUNNING_MAX}, not {text!r}") from None
-    if not 1 <= n <= RUNNING_MAX:
-        raise argparse.ArgumentTypeError(f"expected 1..{RUNNING_MAX}, not {n}")
-    return n
+def running_count(text: str) -> int | tuple[int, ...]:
+    """argparse type: a whole number of request slots, 1..RUNNING_MAX; or, for `gpu-mode pool`, one such number per
+    card in the order of `gpu` ("16,8"), returned as a tuple (parse_args turns it into `max_running_cards`)."""
+    parts = [p.strip() for p in str(text).split(",")]
+    counts = []
+    for part in parts:
+        try:
+            n = int(part)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"expected a whole number 1..{RUNNING_MAX}, or one per pool card "
+                                             f"(16,8), not {text!r}") from None
+        if not 1 <= n <= RUNNING_MAX:
+            raise argparse.ArgumentTypeError(f"expected 1..{RUNNING_MAX}, not {n}")
+        counts.append(n)
+    # one number stays a plain int, so every single-count path is untouched
+    return counts[0] if len(counts) == 1 else tuple(counts)
 
 
 def budget_count(text: str) -> int:
@@ -632,6 +649,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "conversation of the whole --max-context that the pool always holds. The batch windows are sized "
                          "for N at start, so more costs more memory. With --no-kv-pool: the slots, each with the whole "
                          "context's cache. A model of one slot refuses it")
+    ap.add_argument("--pool-weights", type=running_count, metavar="N,N,..", default=None,
+                    help="pool only: the share each card takes of the requests, one number per card in gpu order; "
+                         "routing only, the replicas' own slot counts stay --max-running's")
     ap.add_argument("--kv-pool", action=argparse.BooleanOptionalAction, default=True,
                     help="back every slot's KV cells from one pool as its conversation grows (on by default, for a model "
                          "that has one); --no-kv-pool gives each slot its own KV for the whole --max-context, fixed at "

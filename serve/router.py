@@ -503,7 +503,14 @@ class Router:
     def _grant(self, turn: Turn) -> None:
         replicas = self.pools.get(turn.svc)
         if replicas and turn.generation:
-            least = min(replicas, key=self.in_flight.__getitem__)
+            # The least loaded replica by how full it is (requests over its slots, or over its pool weight when one
+            # is set: weights steer the share while the engine's own slots bound its running requests), ties to
+            # the larger denominator. With equal denominators this orders exactly as the raw request count did.
+            def _denom(r):
+                w = getattr(r, "pool_weight", None)
+                return w if isinstance(w, int) and w > 0 else self._replica_slots(r)
+            least = min(replicas, key=lambda r: (self.in_flight[r] >= self._replica_slots(r),
+                                                 self.in_flight[r] / _denom(r), -_denom(r)))
             preferred = None
             if turn.session:
                 sessions = self.pool_sessions[turn.svc]
