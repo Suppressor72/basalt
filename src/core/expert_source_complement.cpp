@@ -85,6 +85,7 @@ bool FileExpertSource::plan_cache_complement(
     complement_reserved_.clear();   // a failed plan's marks must not leak into a quota-free retry
     headroom_bytes = std::max(headroom_bytes, platform::ram_reserve());   // never lock into the reserve
     bool budgeted = budget_bytes > 0;   // (a budget clamped to a room of 0 still ranks: it keeps none)
+    const uint64_t explicit_budget = budget_bytes;   // an explicit resident budget keeps the packed shared key below
     const auto pin_t0 = std::chrono::steady_clock::now();
     if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
     if (complement_ready_) { err = "FileExpertSource: the cache complement is already pinned"; return false; }
@@ -385,7 +386,7 @@ bool FileExpertSource::plan_cache_complement(
     }
 
     const std::string share_group = SharedRamRegion::env_group();
-    const uint64_t spare_at = bytes;
+    uint64_t spare_at = bytes;
     if (!share_group.empty() && bytes > 0) {
         // Keep the shared cache complement 100% immutable read-only across pool replicas.
         spare_sizes.clear();
@@ -396,6 +397,31 @@ bool FileExpertSource::plan_cache_complement(
                          (double) bytes / 1073741824.0, (double) spare_bytes / 1073741824.0);
         spare_sizes.clear();
     } else bytes += spare_bytes;
+
+    // Canonical shared layout (fork extension of the packed sharing above): when no explicit resident budget
+    // was given, the shared region holds every expert at its canonical layout offset instead of this replica's
+    // packed complement offsets. The packed plan still decides which experts this replica backs (its core and
+    // budget omissions stay kNoComplement); only their addresses change, so replicas with different GPU tiers
+    // (different cores, different packed sizes) fingerprint one region and share it. The owner populates every
+    // expert (a sibling may back experts this replica keeps core-only); the region is larger than the packed
+    // complement by exactly those core experts. An explicit --resident-budget-gib keeps the packed key: the
+    // full region would grow past the budget the packed copy was sized to.
+    const bool shared_canonical = !share_group.empty() && bytes > 0 && explicit_budget == 0;
+    std::vector<uint64_t> canonical;
+    uint64_t region_bytes = bytes;
+    if (shared_canonical) {
+        canonical.reserve(offsets.size());
+        uint64_t at = 0;
+        for (int64_t layer = 0; layer < n_layers_; ++layer)
+            for (int64_t expert = 0; expert < n_expert_; ++expert) {
+                canonical.push_back(at);
+                at += size_at(layer, expert);
+            }
+        region_bytes = at;
+        for (size_t i = 0; i < offsets.size(); ++i)
+            if (offsets[i] != kNoComplement) offsets[i] = canonical[i];
+        spare_at = region_bytes;
+    }
 
     // The experts the GPU cache was filled from sit in the file cache and the mapping; give them back first, so the
     // arena below does not have to reclaim them while the drive is being read.
@@ -424,8 +450,10 @@ bool FileExpertSource::plan_cache_complement(
     };
     if (bytes > 0 && !share_group.empty()) {
         const std::string key = SharedRamRegion::make_key(
-            share_group, "exp", complement_fingerprint(path_, file_off_, bytes, offsets));
-        if (complement_shared_.open(key, ram_padded(bytes), "cache complement")) {
+            share_group, "exp",
+            shared_canonical ? complement_fingerprint(path_, file_off_, region_bytes, canonical)
+                             : complement_fingerprint(path_, file_off_, bytes, offsets));
+        if (complement_shared_.open(key, ram_padded(region_bytes), "cache complement")) {
             arena = complement_shared_.data();
             host = static_cast<const uint8_t*>(arena);
             register_arena = pin;
@@ -433,29 +461,29 @@ bool FileExpertSource::plan_cache_complement(
             if (attached_shared) {
                 basalt::log::info("basalt",
                                   "FileExpertSource: attached to shared RAM cache complement (%.2f GiB, %llu bytes, key=%s), skipping duplicate read",
-                                  (double) bytes / 1073741824.0, (unsigned long long) bytes, key.c_str());
+                                  (double) region_bytes / 1073741824.0, (unsigned long long) region_bytes, key.c_str());
             } else {
                 basalt::log::info("basalt",
                                   "FileExpertSource: created shared RAM cache complement (%.2f GiB, %llu bytes, key=%s, %s)",
-                                  (double) bytes / 1073741824.0, (unsigned long long) bytes, key.c_str(),
+                                  (double) region_bytes / 1073741824.0, (unsigned long long) region_bytes, key.c_str(),
                                   pin ? "page-locked" : "pageable resident");
             }
         } else {
             basalt::log::warn("basalt",
                               "FileExpertSource: shared RAM cache complement unavailable (%llu bytes, key=%s); falling back to private RAM",
-                              (unsigned long long) bytes, key.c_str());
+                              (unsigned long long) region_bytes, key.c_str());
         }
     }
     if (bytes > 0 && arena == nullptr) {
         basalt::log::info("basalt", "FileExpertSource: allocating %.2f GiB %s cache complement",
-                     (double) bytes / 1073741824.0, pin ? "page-locked" : "pageable resident");
+                     (double) region_bytes / 1073741824.0, pin ? "page-locked" : "pageable resident");
         if (pin) {
             // Allocation-backed pins need no portable registration. Ordinary spans are registered after the read.
-            const bool huge = !pin_reaches_cma(bytes);
+            const bool huge = !pin_reaches_cma(region_bytes);
             if (!huge)
                 basalt::log::info("basalt", "FileExpertSource: the complement reaches into the CMA pageblocks: base "
                                             "pages, so its pin moves no huge page");
-            if (allocation.allocate(bytes, true, huge)) arena = allocation.data();
+            if (allocation.allocate(region_bytes, true, huge)) arena = allocation.data();
             if (arena != nullptr) {
                 register_arena = true;
             } else {
@@ -463,7 +491,7 @@ bool FileExpertSource::plan_cache_complement(
             }
         }
         if (arena == nullptr) {
-            arena = basalt::platform::alloc_aligned((size_t) bytes, kArenaAlign);
+            arena = basalt::platform::alloc_aligned((size_t) region_bytes, kArenaAlign);
             if (arena == nullptr) {
                 err = "FileExpertSource: pageable resident complement allocation failed";
                 return false;
@@ -478,7 +506,7 @@ bool FileExpertSource::plan_cache_complement(
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
             if (offsets[index] == kNoComplement) continue;
             const uint64_t blob_bytes = blob_bytes_at(layer, expert);
-            if (offsets[index] > bytes || blob_bytes > bytes - offsets[index] || mapped_blob(layer, expert) == nullptr) {
+            if (offsets[index] > region_bytes || blob_bytes > region_bytes - offsets[index] || mapped_blob(layer, expert) == nullptr) {
                 err = "FileExpertSource: invalid blob bounds while building the cache complement";
                 release();
                 return false;
@@ -487,11 +515,12 @@ bool FileExpertSource::plan_cache_complement(
     std::vector<uint64_t> bounds;   // where a registration the driver refuses whole may be cut: blob starts
     if (register_arena && !allocation.allocation_pinned()) {
         std::vector<uint64_t> starts;
-        for (uint64_t off : offsets) if (off != kNoComplement) starts.push_back(off);
+        if (shared_canonical) starts = canonical;   // every expert is a registration cut in the canonical region
+        else for (uint64_t off : offsets) if (off != kNoComplement) starts.push_back(off);
         uint64_t at = spare_at;
         for (const auto& [blob, count] : spare_sizes)
             for (int64_t i = 0; i < count; ++i, at += stride(blob)) starts.push_back(at);
-        bounds = ram_pin_slices(std::move(starts), ram_padded(bytes), alignment, 1ull << 30);
+        bounds = ram_pin_slices(std::move(starts), ram_padded(region_bytes), alignment, 1ull << 30);
     }
     // Experts are read straight into the arena with unbuffered reads, so the file cache neither copies them nor
     // evicts anything; ranges that are not block-aligned, or a file system without unbuffered reads, take the mapped copy.
@@ -503,12 +532,14 @@ bool FileExpertSource::plan_cache_complement(
         for (int64_t layer = 0; layer < n_layers_; ++layer)
             for (int64_t expert = 0; expert < n_expert_; ++expert) {
                 const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-                if (offsets[index] == kNoComplement) continue;
+                // the canonical owner populates every expert: a sibling whose core differs backs experts
+                // this replica keeps GPU-only, and their bytes must already be in the shared region
+                if (!shared_canonical && offsets[index] == kNoComplement) continue;
                 LoadItem it;
                 it.file = load_file;
                 it.off = file_off_ + blob_off_at(layer, expert);
                 it.bytes = blob_bytes_at(layer, expert);
-                it.host = (uint8_t*) host + offsets[index];
+                it.host = (uint8_t*) host + (shared_canonical ? canonical[index] : offsets[index]);
                 it.count = on_gpu[index] ? 0 : it.bytes;
                 read_bytes += it.bytes;
                 load_plan.add(it);
@@ -528,7 +559,7 @@ bool FileExpertSource::plan_cache_complement(
     complement_device_ = nullptr;
     complement_slice_at_.clear();
     complement_slice_dev_.clear();
-    complement_bytes_ = bytes;
+    complement_bytes_ = region_bytes;
     complement_offsets_ = std::move(offsets);
     complement_pinned_ = false;
     complement_pin_limit_ = 0;

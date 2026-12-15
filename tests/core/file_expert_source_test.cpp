@@ -985,6 +985,86 @@ void test_shared_complement_pool() {
     cache.close();
 }
 
+// Heterogeneous tiers: the owner's GPU cache holds experts {0, 1} and the attacher's only {0}, so
+// their packed complement plans differ ({2} vs {1, 2}) and would fingerprint different regions. The
+// canonical shared layout backs every expert at its layout offset, so the attacher still attaches --
+// including expert 1, which is core-only for the owner and backed only by the attacher.
+void test_shared_complement_heterogeneous() {
+    if constexpr (!basalt::platform::kX86) return;
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0) {
+        (void) cudaGetLastError();
+        return;
+    }
+    using namespace basalt::core;
+    using namespace basalt::kernels::cpu;
+    constexpr int64_t layers = 1;
+    constexpr int64_t experts = 3;
+    constexpr int64_t embedding = 2048;
+    constexpr int64_t feed_forward = 512;
+    TempDirectory dir;
+
+    const int t24 = kStqPairTypeBase;
+    NativeFmt f24;
+    std::string err;
+    require(native_fmt(t24, t24, embedding, feed_forward, f24, err),
+            "PAIR1 native_fmt unavailable for heterogeneous complement test: " + err);
+
+    const uint64_t total = (uint64_t) f24.bytes * (uint64_t) experts;
+    std::ostringstream os;
+    os << "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert " << experts
+       << ", total " << total << ")\n";
+    os << "0 " << t24 << ' ' << t24 << " 0 " << f24.bytes << ' ' << t24 << '\n';
+    for (int64_t e = 0; e < experts; ++e)
+        os << "e 0 " << e << ' ' << t24 << ' ' << t24 << ' ' << t24 << ' ' << f24.bytes << '\n';
+    require(expert_layout_load_text(os.str(), layers, experts, err, embedding, feed_forward),
+            "could not load synthetic v8 layout for heterogeneous complement test: " + err);
+
+    create_experts(dir.path, total, {{0, 'A'}, {f24.bytes, 'B'}, {2 * f24.bytes, 'C'}});
+
+    const std::string group = "fes_shared_het_" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    ScopedShareEnv env_guard(group);
+
+    FileExpertSource owner, attacher;
+    require(owner.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err),
+            "owner FileExpertSource::open failed: " + err);
+    require(attacher.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err),
+            "attacher FileExpertSource::open failed: " + err);
+
+    ExpertCache owner_cache, attacher_cache;
+    require(owner_cache.open(2, layers, experts, (int64_t) f24.bytes, err), "owner cache open failed: " + err);
+    const int32_t os0 = owner_cache.admit(0, 0), os1 = owner_cache.admit(0, 1);
+    require(os0 == 0 && os1 == 1 &&
+            owner_cache.fill_slot(os0, owner.blob(0, 0), nullptr, err, (int64_t) f24.bytes) &&
+            owner_cache.fill_slot(os1, owner.blob(0, 1), nullptr, err, (int64_t) f24.bytes),
+            "owner cache fill failed: " + err);
+    require(attacher_cache.open(1, layers, experts, (int64_t) f24.bytes, err), "attacher cache open failed: " + err);
+    const int32_t as0 = attacher_cache.admit(0, 0);
+    require(as0 == 0 && attacher_cache.fill_slot(as0, attacher.blob(0, 0), nullptr, err, (int64_t) f24.bytes),
+            "attacher cache fill failed: " + err);
+
+    owner.set_spares(1);
+    require(owner.pin_cache_complement(owner_cache, err, /*pin=*/false, {}, -1, 0),
+            "owner pin_cache_complement failed: " + err);
+    require(owner.complement_shared() && !owner.complement_shared_attached(),
+            "expected owner to create the canonical shared complement");
+
+    attacher.set_spares(1);
+    require(attacher.pin_cache_complement(attacher_cache, err, /*pin=*/false, {}, -1, 0),
+            "attacher pin_cache_complement failed: " + err);
+    require(attacher.complement_shared() && attacher.complement_shared_attached(),
+            "expected heterogeneous attacher to attach to the canonical shared complement");
+    require(attacher.spares_free() == 0, "shared complement must have zero mutable spare places");
+    require(attacher.blob(0, 1)[0] == 'B' && attacher.blob(0, 2)[0] == 'C',
+            "attacher canonical complement bytes mismatch (expert 1 is owner-core, attacher-backed)");
+
+    attacher.close();
+    owner.close();
+    attacher_cache.close();
+    owner_cache.close();
+}
+
 }  // namespace
 
 int main() {
@@ -1005,6 +1085,7 @@ int main() {
         test_arena_v8_mixed_layout();
         test_v8_spare_best_fit();
         test_shared_complement_pool();
+        test_shared_complement_heterogeneous();
         std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {
