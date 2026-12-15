@@ -14,6 +14,9 @@
 #include "basalt/core/trace_ring.hpp"
 
 #if defined(BASALT_NVTX) && BASALT_NVTX
+#if defined(_WIN32) && !defined(NOMINMAX)
+#define NOMINMAX   // nvtx3 includes <windows.h>: without it its min and max macros break std::min and std::max
+#endif
 #include <nvtx3/nvToolsExt.h>
 #define BASALT_TRACE_NVTX 1
 #else

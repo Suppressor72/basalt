@@ -198,13 +198,22 @@ bool parity_wide(cudaStream_t s, bool timing) {
         a.qkv = qkv2; a.conv_w = L.conv_w; a.x = x2; a.w_alpha = L.wa; a.w_beta = L.wb; a.dt = L.dt; a.ssm_a = L.ssm_a;
         a.z = z2; a.gamma = L.gamma; a.h = hs; a.gate = gs; a.beta = bs; a.y = ys; a.yq = yq; a.C = C; a.n_embd = N;
         a.h_k = HK; a.h_v = HV; a.eps = EPS;
-        dec_gdn_rec_seg(a, d_rows, 0, W + 5, W, s);
+        float* gts = nullptr;
+        if (g_cluster) {
+            dec_gdn_rec_seg(a, d_rows, 0, W + 5, W, s);
+        } else {   // no clusters: the split segment form a dense batch window runs on every card, the norm in place
+            gts = fbuf((size_t) 2 * (W + 5) * HV);
+            a.o = ys;
+            dec_gdn_gates(a, W + 5, gts, s);
+            dec_gdn_rec_seg_split(a, d_rows, 0, W + 5, W, W + 5, s, nullptr, 0, 0, gts);
+        }
         rec(L.state, 0, 5, h1, g1, b1, y1);   // the 5-row segment alone (same state and inputs as rows 0..4)
         CK(cudaStreamSynchronize(s));
         d += cmp_f("seg wide h", h, hs, (size_t) W * C, ma) + cmp_f("seg wide y", y, ys, (size_t) W * ZV, ma);
         d += cmp_f("seg 5 h", h1, hs + (size_t) W * C, (size_t) 5 * C, ma) + cmp_f("seg 5 y", y1, ys + (size_t) W * ZV, (size_t) 5 * ZV, ma);
         for (void* p : {(void*) s2, (void*) d_rows, (void*) hs, (void*) gs, (void*) bs, (void*) ys, (void*) qkv2, (void*) z2, (void*) x2})
             CK(cudaFree(p));
+        if (gts) CK(cudaFree(gts));
     }
     // the commit of 12 rows at once against 8 then 4, and against the CPU
     double es = 0;

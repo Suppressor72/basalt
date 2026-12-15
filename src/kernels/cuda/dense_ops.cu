@@ -14,6 +14,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <type_traits>
 
 #include <algorithm>
@@ -29,6 +30,12 @@
 #include "dense_ops_attn_prep.cuh"
 #include "dense_ops_candidates.cuh"
 #include "dense_ops_attn_gate.cuh"
+
+// Thread-block clusters exist from compute capability 9.0: below it (the 8.9 build, or a device pass under 9.0) the
+// cluster form of the GDN gating product traps and gdn_gating_proj launches its flat form (the same bits).
+#if defined(BASALT_ARCH_BELOW_SM90) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900)
+#define GP_NO_CLUSTER 1
+#endif
 
 namespace basalt::kernels {
 
@@ -132,6 +139,35 @@ void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N
     check("f32_rows_dot");
 }
 
+// the current device has thread-block clusters (compute capability 9.0+), per device
+static bool gp_clusters() {
+    static std::atomic<signed char> known[64];   // per device: 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    signed char k = known[dev].load(std::memory_order_acquire);
+    if (k == 0) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        k = major >= 9 ? 2 : 1;
+        known[dev].store(k, std::memory_order_release);
+    }
+    return k == 2;
+}
+
+template <class In, int HV>
+static void gating_launch(const In* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
+                          int64_t T, int64_t K, void* stream) {
+    if (gp_clusters())
+        gdn_gating_proj_kernel<In, HV><<<dim3((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S), 128, 0, (cudaStream_t) stream>>>(
+            x, w_ab, dt, ssm_a, gate, beta, T, K);
+    else
+        gdn_gating_proj_flat_kernel<In, HV><<<(unsigned) ((T + 15) / 16), 32 * GP_S, 0, (cudaStream_t) stream>>>(
+            x, w_ab, dt, ssm_a, gate, beta, T, K);
+}
+
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
@@ -139,9 +175,8 @@ void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, cons
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
     }
-    const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S);
-    if (HV == 32) gdn_gating_proj_kernel<float, 32><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
-    else gdn_gating_proj_kernel<float, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
+    if (HV == 32) gating_launch<float, 32>(x, w_ab, dt, ssm_a, gate, beta, T, K, stream);
+    else gating_launch<float, 48>(x, w_ab, dt, ssm_a, gate, beta, T, K, stream);
     check("gdn_gating_proj");
 }
 void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
@@ -151,10 +186,9 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
     }
-    const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S);
     const auto* xb = reinterpret_cast<const __nv_bfloat16*>(x);
-    if (HV == 32) gdn_gating_proj_kernel<__nv_bfloat16, 32><<<grid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);
-    else gdn_gating_proj_kernel<__nv_bfloat16, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);
+    if (HV == 32) gating_launch<__nv_bfloat16, 32>(xb, w_ab, dt, ssm_a, gate, beta, T, K, stream);
+    else gating_launch<__nv_bfloat16, 48>(xb, w_ab, dt, ssm_a, gate, beta, T, K, stream);
     check("gdn_gating_proj");
 }
 

@@ -66,6 +66,7 @@ struct VerifyHits {
     const uint64_t* slot_off = nullptr;   // host per-slot offsets when slots differ in size (null: slot * blob)
     int64_t n_slots = 0;   // how many (for the device copy)
     int64_t blob = 0;
+    bool fixed = false;   ///< --diag-fixed-experts: no missed expert goes over the bus (the CPU pool computes them all)
 };
 
 /// --profile: the GPU's idle time between a verify window and the draft round after it, and back (from globaltimer
@@ -583,6 +584,7 @@ private:
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
+    bool solo_stage_ = false;              ///< solo windows take the staged share too (--exp solo_stage=1)
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
     /// One window graph per (hand-off base, row count, doorbell variant) and one commit graph per row count.  Which
     /// slots the rows are is data (the staged segment tables), so a membership change re-records nothing.
@@ -807,6 +809,10 @@ private:
     cudaStream_t lz_s_ = nullptr;
     cudaEvent_t lz_fork_ = nullptr, lz_join_ = nullptr;
     bool lz_pending_ = false;                       ///< a commit whose lazy layers no window has applied yet
+    // Without lz_s_ (below compute capability 9.0): the same read-ahead alone on l2a_s_, forked after each layer's MoE
+    // grid, beside its combine, and joined at the window's end.
+    cudaStream_t l2a_s_ = nullptr;
+    cudaEvent_t l2a_fork_ = nullptr, l2a_join_ = nullptr;
     bool finisher_on() const;                        ///< solo windows start with the finisher
     bool lazy_on() const;                            ///< the GDN layers after the first are committed lazily
     /// A commit takes its GDN layers in the form of the graphs that ran its window (lazy_on follows tail_on), and the next
@@ -840,6 +846,7 @@ private:
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch
+    uint8_t* mid_yq_ = nullptr;                               // the sm_89 mid chain's output q8_1 (apart from xq_)
     float *qkv_L_ = nullptr, *h_L_ = nullptr, *gate_L_ = nullptr, *beta_L_ = nullptr;   // per GDN layer
     float *z_ = nullptr, *y_ = nullptr;
     float* gab_ = nullptr;                                    // a batch window's GDN gates: alpha [T][HV], then beta

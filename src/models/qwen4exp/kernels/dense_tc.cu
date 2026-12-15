@@ -28,6 +28,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
+#include <type_traits>
 #include "basalt/log.hpp"
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
@@ -82,6 +84,25 @@ static void opt_in_check(cudaError_t e, const char* who) {
         basalt::log::error("basalt", "%s: shared-memory opt-in failed: %s", who, cudaGetErrorString(e));
         std::abort();
     }
+}
+
+// Bulk copies and transaction barriers (compute capability 9.0): the one-tile, tile and pair kernels.  Below it only
+// the persistent cp.async kernel runs.
+static bool tc_bulk_ok() noexcept {
+    static std::atomic<signed char> known[64];   // per device: 0 unknown, 1 yes, -1 no
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    signed char k = known[dev].load(std::memory_order_acquire);
+    if (k == 0) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        k = major >= 9 ? 1 : -1;
+        known[dev].store(k, std::memory_order_release);
+    }
+    return k > 0;
 }
 
 // The live configuration: DEC_DTC2 2 | 4 | 8 | 16 and DEC_PAIR 2 | 4 | 16 (see src/core/verify/).
@@ -159,11 +180,14 @@ void launch_one(const void* w, const void* x, float* y, int n_in, int n_out, int
 // The layout follows the shape alone (never the column count): where every 16-row tile has a block of its own and fits
 // in shared memory, one bulk copy per row, issued before the grid dependency wait; else whole 16-row tiles where two
 // fit in shared memory and the weights are 16-byte aligned; else 16-row tiles in 512-value chunks, and where those
-// leave SMs idle, two warp groups per tile taking alternate 512-value halves of 1024.
+// leave SMs idle, two warp groups per tile taking alternate 512-value halves of 1024.  Without bulk copies, only the
+// last.
 template<int TYPE>
 DenseTcLayout layout_of(const void* w, int n_in, int n_out) {
-    if (one_ok<TYPE>(w, n_in, n_out)) return DenseTcLayout::one;
-    if (((uintptr_t) w & 15) == 0 && 2 * 16 * (n_in / 256) * Fmt<TYPE>::SB <= 90 * 1024) return DenseTcLayout::tile;
+    const bool bulk = tc_bulk_ok();   // without bulk copies only the split kernels run
+    if (bulk && one_ok<TYPE>(w, n_in, n_out)) return DenseTcLayout::one;
+    if (TYPE == 21) return DenseTcLayout::none;   // IQ3_S takes only the one-tile path
+    if (bulk && ((uintptr_t) w & 15) == 0 && 2 * 16 * (n_in / 256) * Fmt<TYPE>::SB <= 90 * 1024) return DenseTcLayout::tile;
     return n_in % 1024 == 0 && (n_out + 15) / 16 < sm_count() ? DenseTcLayout::split2 : DenseTcLayout::split1;
 }
 
@@ -247,6 +271,7 @@ bool dense_tc_supported(int t, int n_in) noexcept {
 
 bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
     if (w == nullptr || n_out < 1 || ((uintptr_t) w & 3) != 0) return false;
+    if (t == 21) return tc_bulk_ok() && n_in > 0 && n_in % 512 == 0 && n_out > 0 && one_ok<21>(w, n_in, n_out);
     return dense_tc_supported(t, n_in);
 }
 
@@ -329,7 +354,7 @@ bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
     auto ok = [&](int t) {
         return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row;
     };
-    if (!ok(t0) || !ok(t1) || n_in <= 0 || n_in % 512 != 0) return false;
+    if (!tc_bulk_ok() || !ok(t0) || !ok(t1) || n_in <= 0 || n_in % 512 != 0) return false;
     const int tb = 16 * (n_in / 256) * std::max(sb_bytes_lq(t0), sb_bytes_lq(t1));
     return 128 + 8 * 16 * kMaxCols * 4 + 2048 + 2 * tb <= 99 * 1024;
 }
@@ -415,7 +440,7 @@ void dense_tc_l2_prefetch(const void* w, size_t bytes, void* stream) {
     launch_pdl(dense_tc_l2_kernel, dim3(16), dim3(32), 0, (cudaStream_t) stream, (const uint8_t*) w, bytes);
 }
 
-int dense_tc_pair_mask() { return g_pair; }
+int dense_tc_pair_mask() { return tc_bulk_ok() ? g_pair : 0; }
 
 int dense_tc_mask() { return 29; }   // DEC_DTC 1 | 4 | 8 | 16 (see src/core/verify/)
 

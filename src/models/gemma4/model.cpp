@@ -412,6 +412,14 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
             return fail("MXFP8 experts need a hidden size that is a multiple of 128 (layer " + std::to_string(l) + ")");
         if (el.blob_bytes != basalt::kernels::native_expert_layout(el.gu_type, el.d_type, E, g.n_ff_exp).bytes)
             return fail("experts.layout: the blobs of layer " + std::to_string(l) + " are not the size of their type");
+        // a prompt reads NVFP4 experts on the FP4 block-scaled tensor cores alone (compute capability 12.x)
+        if (el.gu_type == kTypeNvfp4) {
+            int major = 0;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_) != cudaSuccess) (void) cudaGetLastError();
+            if (major < 12)
+                return fail("layer " + std::to_string(l) + "'s NVFP4 experts read prompts on FP4 tensor cores, which this card "
+                            "lacks; convert the pack with --experts-mxfp8 0-" + std::to_string(g.n_layers - 1));
+        }
         mxfp8_experts_ = mxfp8_experts_ || el.gu_type == kTypeMxfp8;
         w.gu_type = el.gu_type;
         w.d_type = el.d_type;

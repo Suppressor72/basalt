@@ -180,6 +180,7 @@ inline void run_ref(const Layer& L, const float* x, Bufs& b, int T, cudaStream_t
 inline cudaStream_t g_side = nullptr;
 inline cudaEvent_t g_fork = nullptr, g_join = nullptr;
 inline int g_gdnf = 1;
+inline bool g_cluster = true;   // thread-block clusters (compute capability 9.0 or up): dec_gdn_rec and dec_gdn_rec_seg run
 inline void run_gdnf(const Layer& L, const float* x, Bufs& b, int T, cudaStream_t s, int stages = 7,
               unsigned long long* = nullptr) {
     const bool fork = g_gdnf >= 2 && stages == 7;

@@ -25,6 +25,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/platform/system.hpp"
@@ -221,6 +222,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "inkling2: " + err};
     flags_ = req;
+    const char* chain = std::getenv("INK_Q8P_CHAIN");   // 1: the planes' chain below 9.0 too (an A/B)
+    basalt::kernels::native_q8_planes_ada_enable(!(chain != nullptr && chain[0] == '1'));
     // one slot's window graphs: a slot beside it counts its own as it takes a conversation (Session::ensure_positions)
     elastic_keep_ = inkling2::elastic_keep(1, batch_graphs_bytes(std::max(req.sessions, 1)), driver_floor());
     {

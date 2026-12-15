@@ -248,7 +248,7 @@ void Prompt::peer_join(int n) {
 bool Prompt::local_experts(const LayerWeights& w, int n, int rows) {
     const int E = g_.n_embd, F = g_.n_ff_exp, k = g_.n_used, pairs = rows * k;
     bk::moe_sort(b().ids, rows, k, n, b().sort_scr, b().bounds, b().tok, b().dst, b().exp, strm());
-    if (w.gu_type == kTypeNvfp4 && w.d_type == kTypeNvfp4 && fp4_shape()) {
+    if (w.gu_type == kTypeNvfp4 && w.d_type == kTypeNvfp4 && fp4_shape() && fp4_cores()) {
         return experts_fp4(w, n, rows);
     }
     if (w.gu_type == kTypeMxfp8 && w.d_type == kTypeMxfp8 && mxfp8_shape()) {

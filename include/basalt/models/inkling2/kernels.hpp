@@ -411,6 +411,8 @@ void experts_down(const ExpertCall& e, const MoeFinish& f, int rows, void* strea
 /// merge), then experts_finish runs the finish.
 void experts_down_rows(const ExpertCall& e, const MoeFinish& f, int rows, void* stream);
 void experts_finish(const ExpertCall& e, const MoeFinish& f, int rows, void* stream);
+/// The same finish (the same bits), a block a row: the rows in parallel, for the grouped experts below 9.0.
+void experts_finish_par(const ExpertCall& e, const MoeFinish& f, int rows, void* stream);
 
 // ---- head --------------------------------------------------------------------------------------------------------------
 

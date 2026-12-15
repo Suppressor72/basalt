@@ -57,9 +57,8 @@ void Prefill::Run::Chunk::Experts::Group::flush() {
     if (fp4_l) { fp4_flush(); return; }
     if (gg.n <= gg.first) return;
     const auto& f = lay.fmt[(size_t) l];
-    if (gg_nslots > 0) {   // the copies land in order: the last one covers the others
-        cudaStreamWaitEvent(m.cs, m.copied[gg_slots[gg_nslots - 1]], 0);
-    }
+    // every copy: slots copied ahead of the routing need not land in the group's order
+    for (int i = 0; i < gg_nslots; ++i) cudaStreamWaitEvent(m.cs, m.copied[gg_slots[i]], 0);
     float* sc = f.tail ? grp_scales(m.grp_d) : nullptr;
     if (!mmq::gather_native_group(gg, f.up_off, mmq_gb, f.down_off, mmq_db, m.grp_gu, mmq_gub,
                                   m.grp_d, mmq_db, m.cs, sc ? f.bytes - f.tail : 0, sc, mmq_ub)) {

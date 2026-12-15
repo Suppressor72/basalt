@@ -497,6 +497,12 @@ static bool check_decode_graph(bool reduced) {
               upload_cache(&dv, vp) &&
               alloc(&scratch, ink::attention_decode_scratch(rows, cap)) &&
               check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "graph stream");
+    // Below compute capability 9.0 there is no griddepcontrol: the chain's programmatic launches go out plain, so the
+    // captured graph holds none and only its bits are checked.
+    int dev = 0, major = 0;
+    ok = ok && check_cuda(cudaGetDevice(&dev), "graph device") &&
+         check_cuda(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "graph device major");
+    const bool pdl_device = major >= 9;
     bool pass = true;
     // Each shape under the serving plan and under the shared ring (the narrow ring, which copies its first tile before the
     // preparation's wait), each reporting the plan it took and the keys it primed.
@@ -581,7 +587,7 @@ static bool check_decode_graph(bool reduced) {
                     "finite=%d pdl_launches=%ld\n", shape.depth, rows, mma_plan_name(plan),
                     info.stages == 0 ? (info.ping_pong ? "registers-ping-pong" : "registers") : mma_ring_name(info), replays,
                     info.prime_span, identical, (long long) bucket, (long long) fewest, finite, pdl_launches);
-        pass &= identical && finite && pdl_launches > 0 && primed;
+        pass &= identical && finite && (pdl_launches > 0 || !pdl_device) && primed;
     }
     if (stream) cudaStreamDestroy(stream);
     for (void* p : {(void*) dy, (void*) dtaps, (void*) dqs, (void*) drs, (void*) dkr, (void*) dvr, (void*) dtable, (void*) dq,

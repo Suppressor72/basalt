@@ -14,8 +14,9 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
   GPU 0 is the main card. When `CUDA_VISIBLE_DEVICES` is set, the numbers count within its list.
-- The main card must be Blackwell (sm_120). A later card must be sm_120 too, except a peer card of sm_89 (Ada) in a build with
-  `-DPEER_ADA=ON`, or of sm_86 (Ampere) in one with `-DPEER_AMPERE=ON` ([older peer card](#an-older-peer-card)).
+- On this fork every card, the main card included, may be Blackwell (sm_120) or Ada (sm_89), in every mode, when the build holds
+  its code ([an Ada card](#an-ada-sm_89-card)). A later peer card may also be sm_86/sm_80 (Ampere) in a build with
+  `-DPEER_AMPERE=ON` ([an Ampere peer card](#an-ampere-sm_86--sm_80-peer-card)); any other card stops the start with an error.
 - A number past the visible cards or a card listed twice stops the start with an error.
 - **Idle cards:** with `gpu` unset and more cards visible, every model warns once at start (`GPU 1 (RTX 5060 Ti) unused; to use
   more cards set gpu (0,1 or all) and gpu-mode`), in the CLI, the server and the bench. It is a warning, not an error. Naming a
@@ -145,7 +146,13 @@ With `basalt serve --gpu 0,1 --gpu-mode pool`, the server runs one single-GPU en
 set `"gpu": "0,1", "gpu-mode": "pool"` in the model entry. `gpu: all` uses every visible card. Each card needs room for
 its own model and KV cache. The slot limit `max-running` applies per replica; a list gives each card its own, in the
 order of `gpu` (`"max-running": "16,8"` runs 16 slots on the first card and 8 on the second), for cards of different
-sizes. Pool mode has no `gpu-share` setting. Separately, `pool-weights` (`"pool-weights": "6,6,2"`) steers the request
+sizes. Pool mode has no `gpu-share` setting. On this box (two RTX 5090s and one RTX 4090) the measured 3-card defaults are
+`--gpu 0,2,1 --gpu-mode pool` with routing weights in card order: `--pool-weights 9,9,4` for Qwen4-35B-A3B-MXFP8 and
+`--pool-weights 11,11,4` for its NVFP4 pack, derived from the cards' solo wall-clock ratios (2.26 and 2.79) for an expected
+4,4,2 split at 10 concurrent requests. The splits measured exact from the router's grant log, and the walls (MXFP8 20.5 s,
+NVFP4 12.7 s for 10×~50k→1000) sit against capacity bounds of 19.0 s and 10.5 s from the solo means: the gap is indivisibility
+(whole requests, no fractional split), not misweighting — the next integer split, 5,4,1, has a linear makespan of 23.2 s on
+MXFP8. Weights stay launch configuration; there is no serve-side default. Separately, `pool-weights` (`"pool-weights": "6,6,2"`) steers the request
 share per card in the order of `gpu` without changing any replica's slot count, for cards of different speeds.
 
 Clients use the same model alias for every request. The server sends each request to the least full replica (its
@@ -273,11 +280,37 @@ Flash-Next and Qwen4-35B-A3B how many of them are copies of the main card's expe
 For Hy4-flash on two equal 16 GB Blackwell cards, `gpu-mode "split"` is an alternative that splits both the layers' dense/KV footprint
 and the expert tiers across both cards.
 
-## An older peer card
+## An Ada (sm_89) card
 
-Two older architectures can be built for the peer's kernels, each beside an sm_120 main card: sm_89 (Ada) with the
-`-DPEER_ADA=ON` build flag and sm_86 or sm_80 (Ampere) with `-DPEER_AMPERE=ON` (both off by default to keep build times down). Without it, or for any other pre-Blackwell card, the card is refused at the start.
-What such a peer does:
+On this fork every path also runs on sm_89 (Ada): an Ada card can be the only card, the main card or any later card, in
+every mode a model runs. The build must hold its code: `-DCMAKE_CUDA_ARCHITECTURES=89` for Ada cards alone, `"120;89"`
+beside a Blackwell card (`-DPEER_ADA=ON` adds 89 to the list). The engine refuses at start a card its build holds no code
+for. On 8.9 the kernels that need thread-block clusters, bulk async copies or FP4 tensor cores are compiled out and their
+callers take plain kernels ([Ada port notes](../../ADA_PORT_NOTES.md)). Upstream's `-DPEER_ADA=ON` builds only some models' peer kernels for sm_89 and refuses an Ada main card, `split` and the other models' peers; here none of that
+is refused. On a Blackwell + Ada pair:
+
+- Flash-Next: both cards read NVFP4 prompts through MMQ (its FP4 prompt kernels run only when every card is 12.x), so
+  the buffers, chunk plan and row rounding are the same on both. Its decode does not use FP4 tensor cores.
+- DeepSeek and Hy4-flash take an Ada main card or peer: their kernels build for 8.9 as they are (DeepSeek's parity
+  tests pass here). No pack of either has been run here.
+- Inkling 2 Mini runs on an Ada card alone (both packs run here). In `split` or `peer` each card picks its own prompt
+  kernels (FP4 experts only on 12.x, the Q8_0 projections and MXFP8 experts in their 8.9 forms).
+- Gemma 4 and ERNIE-5.5-Flash build for 8.9 and their parity tests pass here. A Gemma 4 pack with NVFP4 experts is
+  refused below 12.x (its prompts read them on FP4 tensor cores): convert it with `--experts-mxfp8` for every layer.
+- Qwen3.6-35B-A3B: below 12.x a prompt chunk's experts run the decode window's tensor-core kernels, 512 rows at a time,
+  instead of the FP4 grouped products (`qwen35_moe_parity_test` checks them here on random experts).
+- GLM-5.3-Flash builds for 8.9 and its kernel parity tests pass here; an Ada card may be its main card or its peer.
+- Qwen4-35B-A3B runs on an Ada card alone (the NVFP4 pack with DFlash 2 runs here): its prompt experts take MMQ as
+  Flash-Next's do, its FP8 and int8 prompt GEMMs and FP8 hyper-connection read their cp.async forms.
+- No pack of Gemma 4, ERNIE, Qwen3.6-35B-A3B or GLM-5.3-Flash has been run here.
+- Not run here: no second card was available, so every two-card mode has been checked only by the parity tests and
+  with the 4090 alone running the `"120;89"` binary.
+
+## An Ampere (sm_86 / sm_80) peer card
+
+As upstream, an Ampere card can be a peer card (never the main card, and never in `split` or `tensor`) in a build
+with `-DPEER_AMPERE=ON` (off by default). Without it, or for any other pre-Blackwell card besides sm_89 (above), the
+card is refused at the start. What such a peer does:
 
 - It holds experts and computes their rows with the standard-CUDA kernels (Q8_1/Q2_0, NVFP4 and the GGUF i-quant rows, dp4a
   arithmetic), in a decode window and in a prompt's expert blocks alike. Its rows reach the main card over the host: no
@@ -290,10 +323,9 @@ What such a peer does:
   experts on the FP4 tensor cores, so beside it the peer's share binds a chunk sooner: Flash-Next's peer takes NVFP4 chunks up to
   767 rows (RTX 5090 with an RTX 4080 peer: x1.36 at 512 rows; with 2,559 rows the share was x0.85 at 1,000 rows and x0.69 at 2,048).
 - Flash-Next's two-stage verify head gives the peer its share of the vocabulary (`q80p_vhead`), as on an sm_120 peer.
-- Flash-Next, GLM-5.3-Flash, DeepSeek and Hy4-flash take an sm_89 or sm_86 peer (DeepSeek and Hy4-flash stage their prompt-share
-  activation there too); the 27B and Inkling refuse the card (`gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Qwen3.8-27B runs peer on sm_120 cards`).
-  Split and tensor need sm_120 cards
-  (`gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on sm_120 cards`).
+- Flash-Next, GLM-5.3-Flash, DeepSeek and Hy4-flash take an sm_86 peer (DeepSeek and Hy4-flash stage their prompt-share
+  activation there too); a model that does not state such a peer refuses the card. `split` and `tensor` run on sm_120
+  or (on this fork) sm_89 cards, never on Ampere.
 
 Three or more cards are community-tested: the path is checked on two cards. Reports from machines with three or four cards are
 welcome ([community](../community.md)).
