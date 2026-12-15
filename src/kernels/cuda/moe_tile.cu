@@ -276,6 +276,7 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         check("moe gate_up_tile");
         return;
     }
+    else {
     const bool small_bulk = p.pairs < kWideGateUp && compact_sm();
     if (p.pairs < kWideGateUp && !small_bulk) {
         gate_up_one<GateUpSmall>(e, p, x, h, s);
@@ -285,6 +286,7 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         if (small_bulk) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
         else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMid>(e, p, xh, h, s);
         else gate_up_one<GateUp>(e, p, xh, h, s);
+    }
     }
     check("moe gate_up_tile");
 }
@@ -315,12 +317,14 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
         check("moe down_tile");
         return;
     }
+    else {
     const cudaStream_t s = (cudaStream_t) stream;
     if (p.pairs < kWideDown) {
         if (compact_sm()) down_one<DownBulk>(e, p, h, y, s);
         else down_one<Down>(e, p, h, y, s);
     } else {
         down_one<DownWide>(e, p, h, y, s);
+    }
     }
     check("moe down_tile");
 }
