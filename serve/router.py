@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import collections
 import hashlib
+import json
+import os
 import threading
 import time
 
@@ -44,6 +46,10 @@ from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
 from serve.util.console import tagged
 
 WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
+
+# LOCAL ONLY (fork): BASALT_GRANT_LOG names a file that gets one JSON line per pool grant (the grant's
+# replica snapshot and choice), for measuring routing splits. Unset in production; never upstream it.
+_GRANT_LOG_PATH = os.environ.get("BASALT_GRANT_LOG")
 PARK_BUSY_WAIT_S = 3.0      # a model's last request may still be closing its books when its turn ends
 GUARD_BEAT_S = 2.0          # how often the RAM floor is checked while models are parked
 
@@ -745,6 +751,24 @@ class Router(RouterStatus):
                 if turn.prefix in recent:
                     recent.remove(turn.prefix)
                 recent.append(turn.prefix)
+            if _GRANT_LOG_PATH:
+                preferred_kind = "session" if turn.session else "prefix" if turn.prefix else "least"
+                record = {
+                    "ts": time.time(),
+                    "service": getattr(turn.svc, "model", None),
+                    "replicas": [{"idx": i, "gpu": list(getattr(r, "gpu_indices", [getattr(r, "gpu_index", None)])),
+                                  "in_flight": self.in_flight[r], "slots": self._replica_slots(r),
+                                  "denom": getattr(r, "pool_weight", None) or self._replica_slots(r),
+                                  "weight": getattr(r, "pool_weight", None)}
+                                 for i, r in enumerate(replicas)],
+                    "least_idx": replicas.index(least),
+                    "preferred_idx": replicas.index(preferred) if preferred is not None else -1,
+                    "preferred_kind": preferred_kind,
+                    "kind": preferred_kind if preferred is not None and turn.replica is preferred else "least",
+                    "final_idx": replicas.index(turn.replica),
+                }
+                with open(_GRANT_LOG_PATH, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(record) + "\n")
         if turn.generation and turn.holds:
             self.in_flight[turn.replica] += 1
         turn.state = GRANTED
