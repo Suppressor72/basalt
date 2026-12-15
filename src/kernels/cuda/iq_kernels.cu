@@ -96,6 +96,25 @@ int sm_count() {
     return sms[dev];
 }
 
+// The stream grids load their tiles with bulk copies (compute capability 9.0+); below it the per-tile kernels take every
+// call (NVFP4 gate/up with the same bits, NVFP4 down and MXFP8 with their own). Per device.
+bool stream_ok() {
+    static std::atomic<signed char> known[64];   // per device: 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    signed char k = known[dev].load(std::memory_order_acquire);
+    if (k == 0) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        k = major >= 9 ? 2 : 1;
+        known[dev].store(k, std::memory_order_release);
+    }
+    return k == 2;
+}
+
 // The shared memory the stream grids take beyond 48 KB, set once a device for every instantiation.
 template<int TY, int CT>
 bool stream_smem_one() {
@@ -568,11 +587,11 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
 #undef GU_MIX_CASE
             default: basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
         }
-    } else if (ACT != Act::Relu2 && sm90 && !v1 && !g_old_kernels && L.gu_type == 40 && cap_entries >= kStreamWide &&
-               cap_groups <= kNvMaxGroups && L.n_embd == 2304 && L.n_ff % 16 == 0) {
+    } else if (ACT != Act::Relu2 && !v1 && !g_old_kernels && L.gu_type == 40 && cap_entries >= kStreamWide &&
+               cap_groups <= kNvMaxGroups && L.n_embd == 2304 && L.n_ff % 16 == 0 && stream_ok()) {
         launch_gu_stream<40, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-    } else if (ACT != Act::Relu2 && sm90 && !v1 && !g_old_kernels && L.gu_type == 46 && cap_groups <= kNvMaxGroups &&
-               L.n_embd == 2304 && L.n_ff % 16 == 0) {
+    } else if (ACT != Act::Relu2 && !v1 && !g_old_kernels && L.gu_type == 46 && cap_groups <= kNvMaxGroups &&
+               L.n_embd == 2304 && L.n_ff % 16 == 0 && stream_ok()) {
         gu_stream<46>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
     } else
     switch (L.gu_type) {
@@ -659,10 +678,10 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         // a block row an entry (striding past kSpMaxRows): the call's entries, not its groups, are the work
         launch_down_sparse((unsigned) std::min<int64_t>(cap_entries, kSpMaxRows), s, chain, grp_ptr, grp_start, n_groups,
                            ent_dst, hq, act_mask, L, out);
-    } else if (sm90 && !v1 && !g_old_kernels && L.d_type == GGML_TYPE_NVFP4 && L.gu_type == L.d_type &&
-        cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 32 == 0) {
+    } else if (!v1 && !g_old_kernels && L.d_type == GGML_TYPE_NVFP4 && L.gu_type == L.d_type &&
+        cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 32 == 0 && stream_ok()) {
         down_stream<40>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
-    } else if (sm90 && !v1 && !g_old_kernels && L.d_type == 46 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 16 == 0) {
+    } else if (!v1 && !g_old_kernels && L.d_type == 46 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 16 == 0 && stream_ok()) {
         down_stream<46>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
     } else switch (L.d_type) {
 #define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, chain, mxfp4_cpasync); break;

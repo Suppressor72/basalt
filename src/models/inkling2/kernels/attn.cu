@@ -237,7 +237,7 @@ void attention_window(const AttnPrep& pa, const AttnArgs& a, int rows, int64_t m
     if (rows <= 0) return;
     const int fused_splits = (int) std::max<int64_t>(1, (max_keys + kUnit - 1) / kUnit);
     if (!a.int8 || rows > kFusedRows || fused_splits > kClusterSplits || a.q8 == nullptr || a.seg.at.n > 0 ||
-        a.seg.at_d != nullptr || mma_decode(a, rows, max_keys)) {
+        a.seg.at_d != nullptr || mma_decode(a, rows, max_keys) || !cluster_device()) {
         decode_prepare(pa, rows, stream);
         attention_decode(a, rows, max_keys, scratch, nullptr, stream);
         return;

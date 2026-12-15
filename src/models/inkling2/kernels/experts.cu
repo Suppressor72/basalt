@@ -267,6 +267,13 @@ void experts_finish(const ExpertCall& e, const MoeFinish& mf, int rows, void* st
     check("experts_finish");
 }
 
+void experts_finish_par(const ExpertCall& e, const MoeFinish& mf, int rows, void* stream) {
+    if (rows <= 0 || rows > kBatchRows || mf.k * rows != e.pairs) throw std::runtime_error("inkling2 experts_finish: rows");
+    bk::launch_pdl(finish_row_kernel, dim3((unsigned) rows, kWidth / 256), dim3(256), 0, (cudaStream_t) stream,
+                   finish_of(e, mf, rows));
+    check("experts_finish_par");
+}
+
 namespace {
 void down_any(const ExpertCall& e, const MoeFinish& mf, int rows, bool fin, void* stream) {
     check_call(e, "experts_down");

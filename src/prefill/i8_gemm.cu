@@ -6,6 +6,7 @@
 // Here on the int8 mma (m16n8k32 s8, int32 accumulators: exact over any K the models have).
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/i8_rows.cuh"
+#include "basalt/kernels/tma_device.hpp"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -172,6 +173,9 @@ __device__ __forceinline__ void decode_planes(unsigned char* ws, int tid) {
 
 template <class C>
 __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ Args p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    __trap();   // TMA and mbarrier transaction counts: gemm_ada_kernel runs below compute capability 9.0
+#else
     extern __shared__ __align__(1024) unsigned char raw[];
     unsigned char* act = raw;
     unsigned char* wt = raw + C::ACT;
@@ -410,6 +414,171 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                 }
             }
     });
+#endif
+}
+
+// Below compute capability 9.0 (no TMA, no mbarrier transaction counts): gemm_kernel's tiles, pieces, fragments and
+// epilogue, with every warp loading the stages itself by cp.async, double- or triple-buffered by commit groups and
+// barriers (zero-filled past the tokens and the segment's rows, where the tensor maps fill zeros). The int32 sums are
+// exact, so every output has gemm_kernel's bits. The matrices' pointers ride in the descriptors' first words.
+__device__ __forceinline__ void cp16z(void* dst, const void* src, bool ok) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(su(dst)), "l"(src), "r"(ok ? 16 : 0) : "memory");
+}
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
+
+template <class C>
+__global__ void __launch_bounds__(C::NT - 32, 1) gemm_ada_kernel(const __grid_constant__ Args p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    __trap();   // gemm_kernel runs from compute capability 9.0
+#else
+    constexpr int NC = C::NT - 32;   // gemm_kernel's consumer warps, without its producer warp
+    static_assert((C::BT + C::BR) * (BK / 16) % NC == 0);
+    extern __shared__ __align__(1024) unsigned char raw[];
+    unsigned char* act = raw;
+    unsigned char* wt = raw + C::ACT;
+    struct Piece {
+        int si, row0, tok0, kt0, kn;
+    };
+    const int row_tiles = p.tiles / p.tok_tiles;
+    auto tile_piece = [&](int row_tile, int tok_tile, int kt0, int kn) {
+        int si = 0;
+        for (int i = 1; i < p.nseg; ++i)
+            if (row_tile >= p.seg[i].tile0) si = i;
+        return Piece{si, (row_tile - p.seg[si].tile0) * C::BR, tok_tile * C::BT, kt0, kn};
+    };
+    const bool skc = !p.persist && (int) blockIdx.x >= p.tiles * p.splits;
+    int u0 = 0, u1 = 0, split = 0;
+    if (skc) {
+        const int j = (int) blockIdx.x - p.tiles * p.splits;
+        u0 = (int) ((int64_t) p.sk_units * j / p.sk_ctas);
+        u1 = (int) ((int64_t) p.sk_units * (j + 1) / p.sk_ctas);
+    }
+    auto piece_of = [&](int b) {
+        split = b / p.tiles;
+        const int tile = b - split * p.tiles;
+        const int first = tile / (p.group * row_tiles) * p.group;
+        const int gsz = min(p.group, p.tok_tiles - first), in = tile - first * row_tiles;
+        const int kps = p.k_tiles / p.splits;
+        return tile_piece(in / gsz, first + in % gsz, split * kps, kps);
+    };
+    auto for_pieces = [&](auto&& f) {
+        if (!skc) {
+            if (!p.persist) { f(piece_of((int) blockIdx.x)); return; }
+            for (int b = (int) blockIdx.x; b < p.tiles; b += (int) gridDim.x) f(piece_of(b));
+            return;
+        }
+        for (int u = u0; u < u1;) {
+            const int t = u / p.k_tiles, k0 = u - t * p.k_tiles, kn = min(p.k_tiles - k0, u1 - u);
+            f(tile_piece(t % row_tiles, p.sk_tok0 + t / row_tiles, k0, kn));
+            u += kn;
+        }
+    };
+    const int8_t* a_src = reinterpret_cast<const int8_t*>(p.tm[0].w[0]);
+    const int64_t K = (int64_t) p.k_tiles * BK;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wtk = warp / C::WR, wrw = warp % C::WR;
+    const int am = lane >> 3, a_row = (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
+    const int b_row = (lane & 7) + ((lane >> 4) << 3), b_col = ((lane >> 3) & 1) * 16;
+    static_assert(C::MR % 2 == 0);
+    for_pieces([&](const Piece& pc) {
+        const int8_t* w_src = reinterpret_cast<const int8_t*>(p.tm[1 + pc.si].w[0]);
+        const int seg_rows = p.seg[pc.si].rows;
+        // stage kt of the piece into slot st, as the tensor maps' 128-byte-swizzled boxes
+        auto load = [&](int kt, int st) {
+            const int64_t k0 = (int64_t) (pc.kt0 + kt) * BK;
+#pragma unroll
+            for (int i = tid; i < (C::BT + C::BR) * (BK / 16); i += NC) {
+                const int r = i >> 3, c = (i & 7) * 16;
+                if (r < C::BT) {
+                    const bool ok = pc.tok0 + r < p.ntok;
+                    cp16z(act + st * C::BT * BK + sw(r, c), a_src + (ok ? (int64_t) (pc.tok0 + r) * K + k0 + c : 0), ok);
+                } else {
+                    const int wr = r - C::BT;
+                    const bool ok = pc.row0 + wr < seg_rows;
+                    cp16z(wt + st * C::BR * BK + sw(wr, c), w_src + (ok ? (int64_t) (pc.row0 + wr) * K + k0 + c : 0), ok);
+                }
+            }
+        };
+#pragma unroll
+        for (int s = 0; s + 1 < C::ST; ++s) {
+            if (s < pc.kn) load(s, s);
+            cp_commit();
+        }
+        int acc[C::MT][C::MR][4] = {};
+        for (int kt = 0; kt < pc.kn; ++kt) {
+            // the slot computed one stage ago, freed by the barrier after it
+            if (kt + C::ST - 1 < pc.kn) load(kt + C::ST - 1, (kt + C::ST - 1) % C::ST);
+            cp_commit();
+            cp_wait<C::ST - 1>();
+            __syncthreads();
+            const int st = kt % C::ST;
+            const unsigned char* as = act + st * C::BT * BK;
+            const unsigned char* ws = wt + st * C::BR * BK;
+            unsigned af[2][C::MT][4], bf[2][C::MR][2];
+            auto ld = [&](int ks, unsigned (&a)[C::MT][4], unsigned (&b)[C::MR][2]) {
+#pragma unroll
+                for (int mt = 0; mt < C::MT; ++mt)
+                    ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3], su(as + sw(wtk * C::WTOK + mt * 16 + a_row, ks * 32 + a_col)));
+#pragma unroll
+                for (int mr = 0; mr < C::MR; mr += 2)
+                    ldsm4(b[mr][0], b[mr][1], b[mr + 1][0], b[mr + 1][1], su(ws + sw(wrw * C::WROW + mr * 8 + b_row, ks * 32 + b_col)));
+            };
+            ld(0, af[0], bf[0]);
+#pragma unroll
+            for (int ks = 0; ks < BK / 32; ++ks) {
+                const int slot = ks & 1;
+                if (ks + 1 < BK / 32) ld(ks + 1, af[slot ^ 1], bf[slot ^ 1]);
+#pragma unroll
+                for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+                    for (int mr = 0; mr < C::MR; ++mr)
+                        mma_s8(acc[mt][mr], af[slot][mt][0], af[slot][mt][1], af[slot][mt][2], af[slot][mt][3], bf[slot][mr][0],
+                               bf[slot][mr][1]);
+            }
+            __syncthreads();
+        }
+        const Seg sg = p.seg[pc.si];
+        const int g = lane >> 2, c2 = 2 * (lane & 3);
+#pragma unroll
+        for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int tk = pc.tok0 + wtk * C::WTOK + mt * 16 + g + h * 8;
+                if (tk >= p.ntok) continue;
+                if (skc) {
+                    int* prow = p.sk + (int64_t) (tk - p.sk_tok0 * C::BT) * sg.rows;
+#pragma unroll
+                    for (int mr = 0; mr < C::MR; ++mr) {
+                        const int r = pc.row0 + wrw * C::WROW + mr * 8 + c2;
+                        if (r < sg.rows) {
+                            atomicAdd(prow + r, acc[mt][mr][2 * h]);
+                            atomicAdd(prow + r + 1, acc[mt][mr][2 * h + 1]);
+                        }
+                    }
+                    continue;
+                }
+                if (p.part != nullptr) {
+                    int* prow = p.part + ((int64_t) split * p.ntok + tk) * p.part_ld + sg.part_off;
+#pragma unroll
+                    for (int mr = 0; mr < C::MR; ++mr) {
+                        const int r = pc.row0 + wrw * C::WROW + mr * 8 + c2;
+                        if (r < sg.rows) *reinterpret_cast<int2*>(prow + r) = make_int2(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                    }
+                    continue;
+                }
+                const float sa = p.a_scale[tk];
+#pragma unroll
+                for (int mr = 0; mr < C::MR; ++mr) {
+                    const int r = pc.row0 + wrw * C::WROW + mr * 8 + c2;
+                    if (r >= sg.rows) continue;
+                    const float2 swv = *reinterpret_cast<const float2*>(sg.scale + r);
+                    i8_store2(sg.dst, sg.ld, tk, r,
+                              make_float2(i8_value(acc[mt][mr][2 * h], sa, swv.x), i8_value(acc[mt][mr][2 * h + 1], sa, swv.y)),
+                              p.epi);
+                }
+            }
+    });
+#endif
 }
 
 // The splits' sums of a split-K product added (exact in int32, so in any order) and stored as the GEMM's epilogue would:
@@ -621,19 +790,27 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) { basalt::log::error("basalt", "i8 gemm: device %d out of range", dev); std::exit(1); }
+    const bool tma = kernels::tma_device();   // below compute capability 9.0: gemm_ada_kernel, the stages without the barriers
     if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(gemm_kernel<C>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) != cudaSuccess) {
+        if (cudaFuncSetAttribute(tma ? gemm_kernel<C> : gemm_ada_kernel<C>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 tma ? C::SMEM : C::ACT + C::WGT) != cudaSuccess) {
             basalt::log::error("basalt", "i8 gemm: shared-memory opt-in failed");
             std::exit(1);
         }
         raised[dev].store(true, std::memory_order_release);
     }
     Args p{};
-    tmap(&p.tm[0], act, tokens, w_cols, C::BT);
+    if (tma)
+        tmap(&p.tm[0], act, tokens, w_cols, C::BT);
+    else
+        p.tm[0].w[0] = (unsigned long long) (uintptr_t) act;
     int tiles = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
-        tmap(&p.tm[1 + i], s.w, s.rows, w_cols, C::BR);
+        if (tma)
+            tmap(&p.tm[1 + i], s.w, s.rows, w_cols, C::BR);
+        else
+            p.tm[1 + i].w[0] = (unsigned long long) (uintptr_t) s.w;
         p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows,
                     tiles, p.part_ld, wide_stores(s, epi), s.planes ? 1 : 0};
         tiles += (int) ((s.rows + C::BR - 1) / C::BR);
@@ -659,7 +836,10 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
     }
     p.persist = persist;
     const int64_t grid = persist ? std::min<int64_t>(p.tiles, sm_count()) : (int64_t) p.tiles * splits + sk.ctas;
-    gemm_kernel<C><<<(unsigned) grid, C::NT, C::SMEM, stream>>>(p);
+    if (tma)
+        gemm_kernel<C><<<(unsigned) grid, C::NT, C::SMEM, stream>>>(p);
+    else
+        gemm_ada_kernel<C><<<(unsigned) grid, C::NT - 32, C::ACT + C::WGT, stream>>>(p);
     ck("gemm");
     if (sk.ctas > 0) {
         const int64_t t0 = (int64_t) sk.tok0 * C::BT, nt = tokens - t0, n = nt * (seg[0].rows / 2);

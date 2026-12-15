@@ -18,6 +18,8 @@
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_read_ada.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -158,6 +160,9 @@ Verifier::~Verifier() {
     if (lz_s_) cudaStreamDestroy(lz_s_);
     if (lz_fork_) cudaEventDestroy(lz_fork_);
     if (lz_join_) cudaEventDestroy(lz_join_);
+    if (l2a_s_) cudaStreamDestroy(l2a_s_);
+    if (l2a_fork_) cudaEventDestroy(l2a_fork_);
+    if (l2a_join_) cudaEventDestroy(l2a_join_);
     if (df_taps_ev_) cudaEventDestroy(df_taps_ev_);
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
     if (sh_hi_) cudaStreamDestroy(sh_hi_);
@@ -250,6 +255,7 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
     xq_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes(max_in, (int) T));
     sh_xq_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes(max_in, (int) T));
+        mid_yq_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) ZV, (int) T));
     qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
     gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
     z_ = b.take<float>(T * ZV); y_ = b.take<float>(T * ZV); gab_ = b.take<float>(2 * T * HV);
@@ -345,6 +351,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     release_gpu_fn().store(&release_live_verifiers);
     cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
     prepare_device();
+    basalt::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
+    basalt::kernels::hc_fused_init();
+    basalt::kernels::wait_abort_init();
+    const int mid_ada = exp_flag("mid_ada", 1);   // 0 the separate kernels, 2 the mid chain with z on dense_tc
+    basalt::kernels::mid_chain_ada_enable(mid_ada == 1 || mid_ada == 2, mid_ada == 2);
+    basalt::kernels::mid_chain_init();
+    basalt::kernels::hc_read_ada_enable(exp_flag("hc_ada", 1) != 0);   // 0 hc8_gr's two kernels on 8.9
+    basalt::kernels::hc_read_ada_init();
+    solo_stage_ = exp_flag("solo_stage", 0) != 0;   // 1: solo windows send a share of the CPU misses over PCIe too
+    // dm_route_ada=0: the route's one kernel on 8.9
+    basalt::kernels::dec_moe_route_ada_enable(exp_flag("dm_route_ada", 1) != 0, solo_stage_);
     wt_ = &wt;
     g_ = &g;
     ss_ = &ss;
@@ -509,15 +526,22 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: commit stream create failed";
         return false;
     }
+    // Below compute capability 9.0 the lazy commit stays off (no lz_s_, so lazy_on() is false): its read-ahead blocks
+    // wait on the stop word beside the MoE tail, whose grids fill the card and wait across blocks, and the window
+    // deadlocks; its commit alone, or a read-ahead that does not wait, competes with the MoE tail and costs more than it
+    // saves.  The read-ahead runs alone instead, launched after the MoE grid (l2a_s_).
+    bool lazy_dev = true;
     {
-        int sms = 0;
+        int sms = 0, major = 0;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device_ >= 0 ? device_ : 0);
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_ >= 0 ? device_ : 0);
         fin_blocks_ = sms;
         // Qwen4-35B-A3B's windows of five to eight rows take the mid chain on every card (bitwise the three kernels it
         // replaces there, and faster); Flash-Next's keep them at 160 SMs or more
         mid_max_t_ = sms < 160 || basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape
                          ? basalt::kernels::kMidChainMaxT : 4;
-        gdn_in_place_ = basalt::core::exp_flag("gdn_in_place", 1) != 0;
+        // below 9.0 the mid chain (mid_chain_ada) leaves a one-row window's state to the commit
+        gdn_in_place_ = basalt::core::exp_flag("gdn_in_place", 1) != 0 && major >= 9;
         mid_rec_flags_ = basalt::core::exp_flag("mid_rec_flags", 0) != 0;
         // the mid chain's kernels for this stage's GDN projection types, loaded here: outside any capture, and only those
         for (int64_t l = lb_; l < le_; ++l) {
@@ -527,12 +551,22 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             if (wqkv != nullptr && wg != nullptr && wout != nullptr && wqkv->native_data && wg->native_data && wout->native_data)
                 basalt::kernels::mid_chain_ready((int) g.n_embd, wqkv->native_type, wg->native_type, wout->native_type);
         }
+        lazy_dev = major >= 9;
+        if (!lazy_dev)
+            basalt::log::info("basalt verify", "lazy GDN commit off, L2 read-ahead after the MoE grid: compute capability %d.x",
+                              major);
     }
     if (!basalt::kernels::gdn_commit_lazy_none(commit_ctl_) ||
-        cudaStreamCreateWithFlags(&lz_s_, cudaStreamNonBlocking) != cudaSuccess ||
+        (lazy_dev && cudaStreamCreateWithFlags(&lz_s_, cudaStreamNonBlocking) != cudaSuccess) ||
         cudaEventCreateWithFlags(&lz_fork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&lz_join_, cudaEventDisableTiming) != cudaSuccess) {
         err = "verify: lazy commit stream create failed";
+        return false;
+    }
+    if (!lazy_dev && (cudaStreamCreateWithFlags(&l2a_s_, cudaStreamNonBlocking) != cudaSuccess ||
+                      cudaEventCreateWithFlags(&l2a_fork_, cudaEventDisableTiming) != cudaSuccess ||
+                      cudaEventCreateWithFlags(&l2a_join_, cudaEventDisableTiming) != cudaSuccess)) {
+        err = "verify: L2 read-ahead stream create failed";
         return false;
     }
     *(volatile uint32_t*) h_pend_ = 0;

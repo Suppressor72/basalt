@@ -351,7 +351,13 @@ int main(int argc, char** argv) {
     test_sort();
     test_swiglu();
     test_experts(40);
-    test_experts_fp4();
+    int dev = 0, major = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    if (major >= 12)   // moe_fp4 is built for compute capability 12.0 alone; below it the prompt path takes MMQ (above)
+        test_experts_fp4();
+    else
+        std::printf("NVFP4 experts on the FP4 tensor cores: skipped below compute capability 12.0 (no such kernels)\n");
     test_experts(8);
     std::printf("inkling2_prompt_parity: %d failures\n", failures);
     return failures ? 1 : 0;

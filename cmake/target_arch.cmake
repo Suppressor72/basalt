@@ -5,6 +5,9 @@
 #   BASALT_CUDA_CC  120 (discrete Blackwell) or 121 (the integrated Blackwell of a system-on-chip).
 #                   It follows CMAKE_CUDA_ARCHITECTURES, which defaults to 121 on Arm64 and 120 elsewhere. The two are
 #                   independent: -DCMAKE_CUDA_ARCHITECTURES=120 on Arm64 builds for a discrete card in an Arm machine.
+#                   89 (Ada) may stand beside it or alone: the root CMakeLists.txt builds its targets for both, and an
+#                   89-only build keeps the default Blackwell capability here, for messages and for the targets with no
+#                   Ada form, which no 8.9 path launches.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$" OR "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}" MATCHES "^ARM64")
   set(BASALT_ARM64 ON)
 else()
@@ -24,11 +27,21 @@ endif()
 set(BASALT_CUDA_CC "")
 foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
   string(REGEX REPLACE "[-a].*$" "" _base "${_a}")     # 120-real / 121a are still 120 / 121
+  if(_base STREQUAL "89")
+    continue()
+  endif()
   if(NOT _base MATCHES "^(120|121)$" OR (BASALT_CUDA_CC AND NOT _base STREQUAL BASALT_CUDA_CC))
-    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': basalt builds for one compute capability, 12.0 or 12.1 (peer-arch kernels are compiled separately)")
+    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': basalt builds for one Blackwell compute capability, 12.0 or 12.1, and 8.9")
   endif()
   set(BASALT_CUDA_CC ${_base})
 endforeach()
+if(NOT BASALT_CUDA_CC)
+  if(BASALT_ARM64)
+    set(BASALT_CUDA_CC 121)
+  else()
+    set(BASALT_CUDA_CC 120)
+  endif()
+endif()
 # the architecture of the targets that use the FP4 / block-scaled tensor-core instructions
 set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}a-real")
 add_compile_definitions(BASALT_CUDA_CC=${BASALT_CUDA_CC})

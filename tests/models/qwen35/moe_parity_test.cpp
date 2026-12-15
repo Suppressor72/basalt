@@ -1,7 +1,9 @@
 // tests/models/qwen35/moe_parity_test.cpp - a qwen35moe pack's routed experts: the tensor-core W4A16 kernels (decode) against the
 // grouped products (prompt chunks: the FP4 block-scaled path the engine runs, and the MMQ path it replaced), on the first
-// layer's real experts with the same routing, and a double-precision host reference.  Usage:
-//   qwen35_moe_parity_test PACK.basalt [rows]     (skipped, exit 77, without a pack)
+// layer's real experts with the same routing, and a double-precision host reference.  Below compute capability 12.0 (no
+// FP4 tensor cores) a chunk's experts run the decode kernels: there the test checks those against MMQ and the reference,
+// and that a token's rows do not depend on the other tokens, on the pack's experts or, without a pack, random ones.  Usage:
+//   qwen35_moe_parity_test [PACK.basalt [rows]]     (skipped, exit 77, without a pack from 12.0)
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
@@ -28,20 +30,42 @@ namespace fp4 = basalt::prefill::fp4;
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { std::printf("CUDA error %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); return 1; } } while (0)
 
 int main(int argc, char** argv) {
-    if (argc < 2) return 77;
+    int device = 0, major = 0;
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
+        std::printf("no CUDA device\n");
+        return 77;
+    }
+    const bool fp4_cores = major >= 12;
+    if (argc < 2 && fp4_cores) return 77;
     const int H = 2048, F = 512, E = 256, K = 8, N = argc > 2 ? std::atoi(argv[2]) : 256, kType = 40;
-    basalt::core::ModelFile file;
-    basalt::core::ModelSources srcs;
-    std::string err;
-    if (!file.open(argv[1], err)) { std::printf("open: %s\n", err.c_str()); return 77; }
-    basalt::core::model_sources(file, srcs);
     const size_t blob = moe::blob_bytes(H, F), layer = blob * E;
     std::vector<uint8_t> host(layer);
-    {
+    if (argc >= 2) {
+        basalt::core::ModelFile file;
+        basalt::core::ModelSources srcs;
+        std::string err;
+        if (!file.open(argv[1], err)) { std::printf("open: %s\n", err.c_str()); return 77; }
+        basalt::core::model_sources(file, srcs);
         std::ifstream f(argv[1], std::ios::binary);
         f.seekg((std::streamoff) srcs.experts.offset);
         f.read((char*) host.data(), (std::streamsize) layer);
         if (!f) { std::printf("short read of the experts\n"); return 1; }
+    } else {
+        // random experts in the blob layout (moe_ffn.hpp): any code byte, group scales 0.25 to 3.75, the tail's scales
+        // 1/64, so g, u and y stay a few units wide
+        std::mt19937 gen(11);
+        const size_t tail = moe::tail_offset(H, F);
+        for (int e = 0; e < E; ++e) {
+            uint8_t* b = host.data() + (size_t) e * blob;
+            for (size_t o = 0; o < tail; o += 36) {
+                for (int q = 0; q < 4; ++q) b[o + q] = (uint8_t) (((5 + gen() % 4) << 3) | (gen() % 8));
+                for (int j = 4; j < 36; ++j) b[o + j] = (uint8_t) gen();
+            }
+            const float s[4] = {1.0f / 64, 1.0f / 64, 1.0f / 64, 0.0f};
+            std::memcpy(b + tail, s, sizeof s);
+        }
+        std::printf("no pack: random experts\n");
     }
     uint8_t* dev = nullptr;
     CK(cudaMalloc(&dev, layer));
@@ -88,17 +112,18 @@ int main(int argc, char** argv) {
     CK(cudaMemcpy(didx, idx.data(), idx.size() * 4, cudaMemcpyHostToDevice));
     mmq::iota(dident, P, nullptr);
 
-    // the decode path (as forward_ops.hpp's moe_apply runs a window's rows)
-    {
-        std::vector<unsigned long long> blobs(E);
-        for (int e = 0; e < E; ++e) blobs[(size_t) e] = (unsigned long long) (uintptr_t) (dev + (size_t) e * blob);
-        CK(cudaMemcpy(dblobs, blobs.data(), blobs.size() * 8, cudaMemcpyHostToDevice));
-        basalt::kernels::moe_plan(didx, N, K, E, dblobs, dptr, dstart, dng, ddst, dtok, nullptr);
-        const moe::TilePlan tp{dptr, dstart, dng, ddst, dtok, P};
-        moe::gate_up_tile(ex, tp, dx, N, dxh, dhw, nullptr);
-        moe::down_tile(ex, tp, dhw, dy_old, nullptr);
-        CK(cudaDeviceSynchronize());
-    }
+    // the decode path (as forward_ops.hpp's moe_apply runs a window's rows, and below 12.0 a chunk's) for the first n tokens
+    std::vector<unsigned long long> blobs(E);
+    for (int e = 0; e < E; ++e) blobs[(size_t) e] = (unsigned long long) (uintptr_t) (dev + (size_t) e * blob);
+    CK(cudaMemcpy(dblobs, blobs.data(), blobs.size() * 8, cudaMemcpyHostToDevice));
+    const auto run_tiles = [&](int n, float* dy) {
+        basalt::kernels::moe_plan(didx, n, K, E, dblobs, dptr, dstart, dng, ddst, dtok, nullptr);
+        const moe::TilePlan tp{dptr, dstart, dng, ddst, dtok, n * K};
+        moe::gate_up_tile(ex, tp, dx, n, dxh, dhw, nullptr);
+        moe::down_tile(ex, tp, dhw, dy, nullptr);
+        return cudaDeviceSynchronize() == cudaSuccess;
+    };
+    if (!run_tiles(N, dy_old)) { std::printf("decode run failed\n"); return 1; }
 
     // the grouped path (as forward_ops.hpp's moe_apply runs it)
     mmq::load(kType, 2 * F);
@@ -150,6 +175,72 @@ int main(int argc, char** argv) {
     }
     const double rel = std::sqrt(yn / yd);
     std::printf("y   : mmq vs decode: relative RMS difference = %.5f, max abs = %.4f (rms of y %.4f)\n", rel, ymax, std::sqrt(yd / y_old.size()));
+
+    // a double-precision host reference (dequantize the blob, accumulate in double) of 24 pairs, every column of y: the
+    // decode rows' relative RMS against it, and with y4 the FP4 rows' too
+    const auto host_ref = [&](const std::vector<float>* y4) {
+        static const double e2[16] = {0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6};
+        auto ue = [](unsigned c) { const unsigned e = c >> 3, m = c & 7; return e == 0 ? m / 512.0 : (8 + m) * std::ldexp(1.0, (int) e - 10); };
+        const auto wv = [&](const uint8_t* row, int v) {
+            const uint8_t* blk = row + (size_t) (v / 64) * 36;
+            const int sub = (v % 64) / 16, j = v % 16;
+            const uint8_t byte = blk[4 + 8 * sub + (j % 8)];
+            return e2[j < 8 ? byte & 15 : byte >> 4] * ue(blk[sub]);
+        };
+        double fn = 0, fd = 0, fmx = 0, pn = 0, pmx = 0;
+        const size_t down_off = 2 * (size_t) F * ((size_t) H / 64 * 36);
+        for (int q = 0; q < 24; ++q) {
+            const int p = (q * 337) % P, t = p / K, e = idx[(size_t) p];
+            const uint8_t* b = host.data() + (size_t) e * blob;
+            const float* tail = (const float*) (b + moe::tail_offset(H, F));
+            std::vector<double> h(F);
+            for (int r = 0; r < F; ++r) {
+                double g = 0, u = 0;
+                for (int v = 0; v < H; ++v) {
+                    g += wv(b + (size_t) r * (H / 64) * 36, v) * x[(size_t) t * H + v];
+                    u += wv(b + (size_t) (F + r) * (H / 64) * 36, v) * x[(size_t) t * H + v];
+                }
+                g *= tail[0];
+                u *= tail[1];
+                h[r] = g / (1.0 + std::exp(-g)) * u * tail[2];
+            }
+            for (int c = 0; c < H; ++c) {
+                double y = 0;
+                for (int r = 0; r < F; ++r) y += wv(b + down_off + (size_t) c * (F / 64) * 36, r) * h[r];
+                const double o = y_old[(size_t) p * H + c];
+                if (y4) {
+                    const double a = (*y4)[(size_t) p * H + c];
+                    fn += (a - y) * (a - y);
+                    fmx = std::max(fmx, std::fabs(a - y));
+                }
+                pn += (o - y) * (o - y);
+                pmx = std::max(pmx, std::fabs(o - y));
+                fd += y * y;
+            }
+        }
+        if (y4)
+            std::printf("y   : vs host double reference (24 pairs): fp4 relative RMS = %.5f (max abs %.4f), decode w4a16 = %.5f\n",
+                        std::sqrt(fn / fd), fmx, std::sqrt(pn / fd));
+        else
+            std::printf("y   : vs host double reference (24 pairs): decode w4a16 relative RMS = %.5f (max abs %.4f)\n",
+                        std::sqrt(pn / fd), pmx);
+        return std::sqrt(pn / fd);
+    };
+
+    if (!fp4_cores) {
+        // below 12.0 a chunk runs the decode kernels some rows at a time (forward.cpp's moe_apply): they hold against the
+        // reference and MMQ, and a token's rows keep their bits in a smaller batch
+        const double r_ref = host_ref(nullptr);
+        if (!run_tiles(N / 2, dy_new)) { std::printf("decode half run failed\n"); return 1; }
+        std::vector<float> y_half((size_t) (N / 2) * K * H);
+        CK(cudaMemcpy(y_half.data(), dy_new, y_half.size() * 4, cudaMemcpyDeviceToHost));
+        size_t bad = 0;
+        for (size_t i = 0; i < y_half.size(); ++i) bad += std::memcmp(&y_half[i], &y_old[i], 4) != 0;
+        std::printf("bits: %zu of %zu decode values of the first %d tokens differ between a batch of %d and of %d tokens\n",
+                    bad, y_half.size(), N / 2, N, N / 2);
+        std::printf("FP4 block-scaled path: not run below compute capability 12.0\n");
+        return r_ref < 0.01 && rel < 0.05 && bad == 0 ? 0 : 1;
+    }
 
     // the FP4 block-scaled path, as forward_ops.hpp's moe_apply runs it, for the first n tokens: y by pair index, H16 by entry
     void *da4x, *da4h;
@@ -222,46 +313,7 @@ int main(int argc, char** argv) {
     };
     const double r_pair = diff(y_fp4, y_old, "decode"), r_mmq = diff(y_fp4, y_new, "mmq");
 
-    // a double-precision host reference (dequantize the blob, accumulate in double) of 24 pairs, every column of y
-    {
-        static const double e2[16] = {0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6};
-        auto ue = [](unsigned c) { const unsigned e = c >> 3, m = c & 7; return e == 0 ? m / 512.0 : (8 + m) * std::ldexp(1.0, (int) e - 10); };
-        const auto wv = [&](const uint8_t* row, int v) {
-            const uint8_t* blk = row + (size_t) (v / 64) * 36;
-            const int sub = (v % 64) / 16, j = v % 16;
-            const uint8_t byte = blk[4 + 8 * sub + (j % 8)];
-            return e2[j < 8 ? byte & 15 : byte >> 4] * ue(blk[sub]);
-        };
-        double fn = 0, fd = 0, fmx = 0, pn = 0;
-        const size_t down_off = 2 * (size_t) F * ((size_t) H / 64 * 36);
-        for (int q = 0; q < 24; ++q) {
-            const int p = (q * 337) % P, t = p / K, e = idx[(size_t) p];
-            const uint8_t* b = host.data() + (size_t) e * blob;
-            const float* tail = (const float*) (b + moe::tail_offset(H, F));
-            std::vector<double> h(F);
-            for (int r = 0; r < F; ++r) {
-                double g = 0, u = 0;
-                for (int v = 0; v < H; ++v) {
-                    g += wv(b + (size_t) r * (H / 64) * 36, v) * x[(size_t) t * H + v];
-                    u += wv(b + (size_t) (F + r) * (H / 64) * 36, v) * x[(size_t) t * H + v];
-                }
-                g *= tail[0];
-                u *= tail[1];
-                h[r] = g / (1.0 + std::exp(-g)) * u * tail[2];
-            }
-            for (int c = 0; c < H; ++c) {
-                double y = 0;
-                for (int r = 0; r < F; ++r) y += wv(b + down_off + (size_t) c * (F / 64) * 36, r) * h[r];
-                const double a = y_fp4[(size_t) p * H + c], o = y_old[(size_t) p * H + c];
-                fn += (a - y) * (a - y);
-                pn += (o - y) * (o - y);
-                fd += y * y;
-                fmx = std::max(fmx, std::fabs(a - y));
-            }
-        }
-        std::printf("y   : vs host double reference (24 pairs): fp4 relative RMS = %.5f (max abs %.4f), decode w4a16 = %.5f\n",
-                    std::sqrt(fn / fd), fmx, std::sqrt(pn / fd));
-    }
+    host_ref(&y_fp4);
 
     // a token's rows do not depend on the other tokens: the first half of the tokens alone gives the same bits
     {

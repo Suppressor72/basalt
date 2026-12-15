@@ -515,6 +515,17 @@ void test_format(int type) {
         bool zero = std::all_of(tk.begin(), tk.end(), [](int32_t v) { return v == 0; });
         std::printf("%-48s %s\n", "  the tickets after the calls", zero ? "zero" : "FAIL");
         failures += !zero;
+        // the finish a block a row (after the grouped experts below 9.0): the same bits from the same rows, ring included
+        Call c4 = c;
+        c4.part = dev(part);
+        c4.out = zeros<float>((size_t) c.rows * E);
+        float* ring4 = dev(ring0);
+        ExpertCall e4 = expert_call(X, c4, dnone);
+        experts_finish_par(e4, finish_of(c4, ring4), c4.rows, st);
+        cudaStreamSynchronize(st);
+        std::snprintf(name, sizeof name, "experts %s: the finish a block a row", tag);
+        same_bits(name, host(c4.out, (size_t) c.rows * E).data(), all_on.data(), (size_t) c.rows * E * 4);
+        same_bits("  its ring", host(ring4, ring0.size()).data(), host(ring3, ring0.size()).data(), ring0.size() * 4);
     }
     cudaStreamDestroy(st);
 }

@@ -106,7 +106,7 @@ struct Prefill::Run::Chunk::Experts {
     }
     // NVFP4 experts: FP4 block-scaled tensor cores, read in place from the blobs
     const bool fp4_l = use_mmq && lay.native && mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
-                       lay.fmt[(size_t) l].tail != 0 && T >= FP4_MIN_TOKENS;
+                       lay.fmt[(size_t) l].tail != 0 && T >= FP4_MIN_TOKENS && fp4_tensor_cores();
     const bool fused_nat = use_mmq && stream_all && lay.native &&
                            fused::native_supported(mmq_gt, mmq_dt, mmq_ut, lay.fmt[(size_t) l].n_embd,
                                                    lay.fmt[(size_t) l].n_ff);

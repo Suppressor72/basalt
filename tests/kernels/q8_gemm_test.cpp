@@ -119,7 +119,9 @@ struct GpuWeight {
     }
 };
 
-void test_case(std::mt19937& rng, int64_t ntok, int64_t rows, int64_t cols, bool add, int64_t ld_pad = 0) {
+// replay_only: a shape too large for the double reference, checked bit for bit against the replayed arithmetic alone
+void test_case(std::mt19937& rng, int64_t ntok, int64_t rows, int64_t cols, bool add, int64_t ld_pad = 0,
+               bool replay_only = false) {
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     std::vector<float> x((size_t) (ntok * cols));
     std::vector<float> wf((size_t) (rows * cols));
@@ -135,7 +137,7 @@ void test_case(std::mt19937& rng, int64_t ntok, int64_t rows, int64_t cols, bool
         for (float& v : base) v = dist(rng) * 3.0f;
     }
     std::vector<float> ref = base;
-    ref_q8_double(x, ntok, cols, wb, rows, ref, add);
+    if (!replay_only) ref_q8_double(x, ntok, cols, wb, rows, ref, add);
 
     GpuWeight gw;
     gw.init(wb, rows, cols);
@@ -164,7 +166,7 @@ void test_case(std::mt19937& rng, int64_t ntok, int64_t rows, int64_t cols, bool
 
     double max_abs = 0.0, max_ref = 0.0;
     for (int64_t t = 0; t < ntok; ++t) {
-        for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t r = 0; r < rows && !replay_only; ++r) {
             const float g = got[(size_t) (t * ld + r)];
             const float e = ref[(size_t) (t * rows + r)];
             max_abs = std::max(max_abs, (double) std::fabs(g - e));
@@ -178,13 +180,55 @@ void test_case(std::mt19937& rng, int64_t ntok, int64_t rows, int64_t cols, bool
         }
     }
     const double rel = max_ref > 0.0 ? max_abs / max_ref : max_abs;
-    if (rel > 2e-5) {
+    if (!replay_only && rel > 2e-5) {
         std::printf("FAIL [%lldx%lldx%lld add=%d ld_pad=%lld]: max_abs=%.3e rel=%.3e\n", (long long) ntok,
                     (long long) rows, (long long) cols, (int) add, (long long) ld_pad, max_abs, rel);
         std::exit(1);
     }
-    std::printf("PASS [%4lld x %4lld x %4lld add=%d pad=%lld]: max_abs=%.2e rel=%.2e\n", (long long) ntok,
-                (long long) rows, (long long) cols, (int) add, (long long) ld_pad, max_abs, rel);
+    if (!replay_only)
+        std::printf("PASS [%4lld x %4lld x %4lld add=%d pad=%lld]: max_abs=%.2e rel=%.2e\n", (long long) ntok,
+                    (long long) rows, (long long) cols, (int) add, (long long) ld_pad, max_abs, rel);
+
+    // The header's arithmetic replayed on the GPU's own codes and scales: per 32-value block the int32 dot, scaled by
+    // the activation and weight scales and summed in fp32 in K order (fmaf), then the epilogue. Bit for bit, so any
+    // card's kernel that passes gives every card's bits. The largest shapes check every 13th token and each tile's last.
+    {
+        std::vector<uint8_t> ha(q8::act_bytes(ntok, cols));
+        ck(cudaMemcpy(ha.data(), d_act, ha.size(), cudaMemcpyDeviceToHost), "d2h act");
+        std::vector<int8_t> wc((size_t) (rows * cols));
+        ck(cudaMemcpy(wc.data(), gw.codes(), wc.size(), cudaMemcpyDeviceToHost), "d2h w codes");
+        std::vector<uint16_t> wsc(q8::scale_plane_bytes(rows, cols) / sizeof(uint16_t));
+        ck(cudaMemcpy(wsc.data(), gw.scales_t, wsc.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "d2h w scales");
+        const int8_t* ac = reinterpret_cast<const int8_t*>(ha.data());
+        const float* asc = q8::act_scales(ha.data(), ntok, cols);
+        const int64_t a_ld = q8::act_scale_ld(ntok), w_ld = q8::scale_plane_ld(rows), nb = cols / 32;
+        const bool all = ntok * rows * cols <= 300000000ll;
+        size_t bad = 0, checked = 0;
+        for (int64_t t = 0; t < ntok; ++t) {
+            if (!all && t % 13 != 0 && t % 64 != 63 && t != ntok - 1) continue;
+            for (int64_t r = 0; r < rows; ++r) {
+                float a = 0.0f;
+                for (int64_t b = 0; b < nb; ++b) {
+                    int32_t dot = 0;
+                    for (int i = 0; i < 32; ++i)
+                        dot += (int32_t) ac[t * cols + b * 32 + i] * (int32_t) wc[(size_t) (r * cols + b * 32 + i)];
+                    __half hd;
+                    std::memcpy(&hd, &wsc[(size_t) (b * w_ld + r)], sizeof hd);
+                    a = std::fmaf((float) dot, asc[b * a_ld + t] * __half2float(hd), a);
+                }
+                const float want = add ? y_init[(size_t) (t * ld + r)] + a : a;
+                bad += std::memcmp(&want, &got[(size_t) (t * ld + r)], sizeof want) != 0;
+                ++checked;
+            }
+        }
+        if (bad) {
+            std::printf("FAIL [%lldx%lldx%lld add=%d]: %zu of %zu outputs differ from the replayed arithmetic\n",
+                        (long long) ntok, (long long) rows, (long long) cols, (int) add, bad, checked);
+            std::exit(1);
+        }
+        std::printf("PASS [%4lld x %4lld x %4lld add=%d]: %zu outputs bit for bit as the replayed arithmetic\n",
+                    (long long) ntok, (long long) rows, (long long) cols, (int) add, checked);
+    }
 
     cudaFree(d_x);
     cudaFree(d_act);
@@ -398,7 +442,7 @@ void test_i8row_window_invariance(std::mt19937& rng) {
     cudaStreamDestroy(st);
 }
 
-void test_q8_planes_mmvq_parity(std::mt19937& rng) {
+void test_q8_planes_mmvq_parity_path(std::mt19937& rng, const char* path) {
     namespace bk = basalt::kernels;
     cudaStream_t st = nullptr;
     ck(cudaStreamCreate(&st), "stream");
@@ -445,8 +489,8 @@ void test_q8_planes_mmvq_parity(std::mt19937& rng) {
                 size_t bad = 0, first = 0;
                 for (size_t i = 0; i < b.size(); ++i)
                     if (std::memcmp(&single_ref[i], &b[i], 4) != 0) { if (!bad) first = i; ++bad; }
-                std::printf("FAIL native_q8_planes_mmvq row-invariance %s T=%d (not bitwise identical to T=1): %zu differ, first col %zu row %zu: %.9g vs %.9g\n",
-                            s.name, T, bad, first / s.M, first % s.M, single_ref[first], b[first]);
+                std::printf("FAIL native_q8_planes_mmvq [%s] row-invariance %s T=%d (not bitwise identical to T=1): %zu differ, first col %zu row %zu: %.9g vs %.9g\n",
+                            path, s.name, T, bad, first / s.M, first % s.M, single_ref[first], b[first]);
                 std::exit(1);
             }
             if (T <= 8) {
@@ -459,12 +503,12 @@ void test_q8_planes_mmvq_parity(std::mt19937& rng) {
                 }
                 const double rel = max_ref > 0.0 ? max_abs / max_ref : max_abs;
                 if (rel > 1e-5) {
-                    std::printf("FAIL native_q8_planes_mmvq %s T=%d max_abs=%.3e rel=%.3e\n", s.name, T, max_abs, rel);
+                    std::printf("FAIL native_q8_planes_mmvq [%s] %s T=%d max_abs=%.3e rel=%.3e\n", path, s.name, T, max_abs, rel);
                     std::exit(1);
                 }
             }
         }
-        std::printf("PASS native_q8_planes_mmvq %s T=1..128: bitwise row-invariant & matches native_q8_0_mmvq (rel <= 1e-5)\n", s.name);
+        std::printf("PASS native_q8_planes_mmvq [%s] %s T=1..128: bitwise row-invariant & matches native_q8_0_mmvq (rel <= 1e-5)\n", path, s.name);
         if (s.M == 8664) {
             bk::Q80Segments sg0, sg1;
             sg0.n = sg1.n = 3;
@@ -499,7 +543,7 @@ void test_q8_planes_mmvq_parity(std::mt19937& rng) {
                 }
                 auto check_range = [&](size_t off_ref, size_t off_a, size_t cnt, const char* tag) {
                     if (std::memcmp(seg_ref.data() + off_ref, b.data() + off_ref, cnt * sizeof(float)) != 0) {
-                        std::printf("FAIL seg row-invariance %s T=%d (not bitwise identical to T=1)\n", tag, T);
+                        std::printf("FAIL seg [%s] row-invariance %s T=%d (not bitwise identical to T=1)\n", path, tag, T);
                         std::exit(1);
                     }
                     if (T <= 8) {
@@ -509,7 +553,7 @@ void test_q8_planes_mmvq_parity(std::mt19937& rng) {
                             mr = std::max(mr, std::abs((double) a[off_a + i]));
                         }
                         if ((mr > 0.0 ? ma / mr : ma) > 1e-5) {
-                            std::printf("FAIL seg %s T=%d rel=%.3e\n", tag, T, mr > 0.0 ? ma / mr : ma);
+                            std::printf("FAIL seg [%s] %s T=%d rel=%.3e\n", path, tag, T, mr > 0.0 ? ma / mr : ma);
                             std::exit(1);
                         }
                     }
@@ -518,11 +562,30 @@ void test_q8_planes_mmvq_parity(std::mt19937& rng) {
                 check_range(TMAX * 6552, 8 * 6552, (size_t) T * 1056, "K");
                 check_range(TMAX * 7608, 8 * 7608, (size_t) T * 1056, "V");
             }
-            std::printf("PASS native_q8_planes_mmvq_segments [6552,1056,1056]x2304 T=1..128: bitwise row-invariant & matches (rel <= 1e-5)\n");
+            std::printf("PASS native_q8_planes_mmvq_segments [%s] [6552,1056,1056]x2304 T=1..128: bitwise row-invariant & matches (rel <= 1e-5)\n", path);
         }
         cudaFree(draw); cudaFree(dpl); cudaFree(dx); cudaFree(dxq); cudaFree(y0); cudaFree(y1);
     }
     cudaStreamDestroy(st);
+}
+
+// below 9.0 both paths of the planes (q8p_w1 / q8p_mma, then the chain); from 9.0 the chain
+bool planes_have_ada_path() {
+    int dev = 0, major = 0;
+    return cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+           major < 9;
+}
+
+void test_q8_planes_mmvq_parity(std::mt19937& rng) {
+    if (planes_have_ada_path()) {
+        basalt::kernels::native_q8_planes_ada_enable(true);
+        test_q8_planes_mmvq_parity_path(rng, "q8p_w1/q8p_mma");
+        basalt::kernels::native_q8_planes_ada_enable(false);
+        test_q8_planes_mmvq_parity_path(rng, "chain");
+        basalt::kernels::native_q8_planes_ada_enable(true);
+    } else {
+        test_q8_planes_mmvq_parity_path(rng, "chain");
+    }
 }
 
 void run_bench(std::mt19937& rng) {
@@ -655,7 +718,7 @@ void run_bench(std::mt19937& rng) {
 }
 
 // Decode-window projections through Q8_0 planes (native_q8_planes_mmvq) at the batch round's row counts.
-void run_bench_planes(std::mt19937& rng) {
+void run_bench_planes_path(std::mt19937& rng, const char* path) {
     namespace bk = basalt::kernels;
     struct Sh { const char* name; int M, K; };
     const Sh shs[] = {{"w.proj [8664x2304]", 8664, 2304}, {"w.out [2304x3072]", 2304, 3072}, {"lm_head [200064x2304]", 200064, 2304},
@@ -686,7 +749,7 @@ void run_bench_planes(std::mt19937& rng) {
         ck(cudaMalloc(&dxq, bk::native_q8_1_bytes(s.K, 128)), "dxq");
         bk::native_quantize_q8_1(dx, dxq, s.K, 128, st);
         ck(cudaMalloc(&y, (size_t) 128 * s.M * sizeof(float)), "y");
-        std::printf("%-24s", s.name);
+        std::printf("%-15s %-24s", path, s.name);
         for (const int T : Ts) {
             for (int i = 0; i < 5; ++i) bk::native_q8_planes_mmvq(dpl, dxq, y, s.K, s.M, T, st);
             ck(cudaEventRecord(e0, st), "r0");
@@ -703,6 +766,18 @@ void run_bench_planes(std::mt19937& rng) {
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
     cudaStreamDestroy(st);
+}
+
+void run_bench_planes(std::mt19937& rng) {
+    if (planes_have_ada_path()) {
+        basalt::kernels::native_q8_planes_ada_enable(true);
+        run_bench_planes_path(rng, "q8p_w1/q8p_mma");
+        basalt::kernels::native_q8_planes_ada_enable(false);
+        run_bench_planes_path(rng, "chain");
+        basalt::kernels::native_q8_planes_ada_enable(true);
+    } else {
+        run_bench_planes_path(rng, "chain");
+    }
 }
 
 }  // namespace
@@ -836,8 +911,8 @@ void test_store_bf16(std::mt19937& rng) {
 
 int main(int argc, char** argv) {
     cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.major < 12) {
-        std::printf("SKIP: requires Blackwell (sm_120+)\n");
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.major * 10 + prop.minor < 89) {
+        std::printf("SKIP: requires compute capability 8.9 (the cp.async kernel) or 12.x (TMA)\n");
         return 77;
     }
     std::printf("GPU: %s (sm_%d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
@@ -849,6 +924,8 @@ int main(int argc, char** argv) {
     test_case(rng, 130, 1056, 2304, false);
     test_case(rng, 130, 2304, 3072, true);
     test_case(rng, 257, 6552, 2304, false);
+    // the 128x128 tiles (at least 1024 tokens, 32 row tiles and 800 tiles): ragged token, row and K tails
+    test_case(rng, 1601, 8190, 704, true, 2, true);
     test_invariance_and_segmented(rng);
     test_q8_planes_mmvq_parity(rng);
     test_i8row_window_invariance(rng);

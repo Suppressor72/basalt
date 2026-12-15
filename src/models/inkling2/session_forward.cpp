@@ -146,7 +146,7 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
     // kGuessExperts / rows best) into L2 on the other side stream, while the attention and the glue before the experts
     // run (it starts once the projections are done)
     const int vi = (int) (&v - g_.visits.data());
-    const bool guess = rows <= kGuessRows;
+    const bool guess = rows <= kGuessRows && k.side_reads;
     const bool has_prev_guess = guess && k.guess_pf && vi > 0 && m_.card_of(g_.visits[(size_t) vi - 1].layer) == card;
     // On deep full-attention visits (>= 16K keys = 32..535 MB KV), prefetching before attention_window both contends
     // with attn_mma_kernel on SMs/DRAM and gets evicted from L2 by the KV sweep; deferring past attention_window lands
@@ -219,7 +219,7 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
     bk::native_q8_planes_mmvq(w.out, x.xo_, x.o_, kOutRows, E, rows, k.stream);
     // a wider window: the experts this visit took in the window before into L2 on the side stream, while the glue
     // before the experts runs (it starts once the output projection is done)
-    if (!guess && rows <= kDecodeRows) {
+    if (!guess && rows <= kDecodeRows && k.side_reads) {
         const bk::NativeExpertLayout Lx = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
         cudaEventRecord(k.ra_ev, k.stream);
         cudaStreamWaitEvent(k.ra_st, k.ra_ev, 0);
@@ -335,7 +335,7 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
             throw std::runtime_error("inkling2: the projection fill's fork failed");
         l2_fill(m_.layer(g_.visits[(size_t) vi + 1].layer).proj, proj_bytes(), k.fl_blocks, x.fl_sink_, k.fl_st);
     };
-    const bool fast_experts = (w.gu_type == 40 || w.gu_type == 46) && w.d_type == w.gu_type;
+    const bool fast_experts = (w.gu_type == 40 || w.gu_type == 46) && w.d_type == w.gu_type && k.tile_experts;
     if (fast_experts) {
         experts_gate_up(ec, k.stream);
         if (on_cpu) {   // the card's rows, the RAM experts' rows beside them, then the finish
@@ -348,7 +348,8 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
             experts_down(ec, mf, rows, k.stream);
         }
     } else {   // Q8_0 / other native expert formats (e.g. DQ8 packs' layers 20-23)
-        bk::native_quantize_q8_1(nrm, x.xq_[0], (int) E, rows, k.stream);
+        if (k.tile_experts) bk::native_quantize_q8_1(nrm, x.xq_[0], (int) E, rows, k.stream);
+        else bk::quantize_q8_1_rows(nrm, rows, E, x.xq_[0], k.stream);   // every layer's rows here: the IEEE q8_1 bits
         bk::native_expert_grouped(ec.L, x.ex_ptr_, x.ex_start_, x.ex_ng_, x.ex_dst_, x.ex_tok_,
                                   std::min(ec.pairs, g_.n_expert), ec.pairs, x.xq_[0], x.ex_h_, x.ex_rows_, k.stream);
         if (on_cpu) {
@@ -356,7 +357,8 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
             sh_->cpu->finish(l, rows, ids, x.ex_rows_, k.ex_tally + (size_t) l * g_.n_expert, k.stream);
             fork_open_ = false;
         }
-        experts_finish(ec, mf, rows, k.stream);
+        if (k.tile_experts) experts_finish(ec, mf, rows, k.stream);
+        else experts_finish_par(ec, mf, rows, k.stream);
     }
 }
 

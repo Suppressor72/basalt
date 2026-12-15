@@ -6,6 +6,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 
@@ -197,6 +198,19 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
         if (tp.active) tp.ver.set_solo_rope_offset(ro);
         if (mtp_on) mtp.set_rope_offset(mtp.main_store(), ro);
     }
+    // --diag-batch-check runs a slot's window alone and then the same window batched at the same positions, with no
+    // commit between them.  The solo window advances the slot's PLE history in place (its commit writes the kept
+    // row's history back), so the check puts the history back: the batch window reads what the solo window read.
+    std::vector<uint8_t> ple_keep;
+    float* const ple_hist = o.diag_batch_check && solo_bound_ != nullptr ? solo_bound_->ple_hist : nullptr;
+    if (ple_hist != nullptr) {
+        basalt::core::ConversationStateSizes z;
+        if (!basalt::core::conversation_session_sizes(g, *solo_bound_, z, e)) return {Status::Error, e};
+        ple_keep.resize(z.ple);
+        if (cudaDeviceSynchronize() != cudaSuccess ||
+            basalt::core::device_copy(ple_keep.data(), ple_hist, ple_keep.size(), cudaMemcpyDeviceToHost) != cudaSuccess)
+            return {Status::Error, "the batch check: the PLE history could not be kept"};
+    }
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
@@ -229,6 +243,9 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return {Status::Error, e};
     }
+    if (ple_hist != nullptr && (cudaDeviceSynchronize() != cudaSuccess ||
+                                basalt::core::device_copy(ple_hist, ple_keep.data(), ple_keep.size(), cudaMemcpyHostToDevice) != cudaSuccess))
+        return {Status::Error, "the batch check: the PLE history could not be put back"};
     if (loan_return_.state.active()) ++loan_return_.windows;
     if (!solo_early_err_.empty()) return {Status::Error, solo_early_err_};
     solo_T_ = r.n_tokens;

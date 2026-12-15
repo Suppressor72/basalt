@@ -104,6 +104,9 @@ void native_q8_planes_mmvq(const void* planes, const void* x_q8_1, float* y, int
                            void* stream, float softcap = 0.0f);
 void native_q8_planes_mmvq_segments(const void* planes, int total_rows, const Q80Segments& seg, int n_in, int ncols,
                                     void* stream);
+// Below 9.0 the two calls above take q8p_w1 / q8p_mma: another fixed order with the same column independence (its own
+// bits). false: the chain there too (an A/B); per process, default true.
+void native_q8_planes_ada_enable(bool on);
 
 // native_q8_0_mmvq at one column with the weights read cache-streaming (first in line for L2 eviction): for a
 // matrix read once per use, so it does not push out what the kernels around it read again. The same bits.

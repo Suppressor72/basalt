@@ -67,9 +67,10 @@ bool parse_plan_reclaim(const std::string& text, std::vector<GpuReclaim>& out, s
 /// The bytes `reclaim` names for card `card` (its --gpu number); 0 when it names none.
 uint64_t reclaim_of(const std::vector<GpuReclaim>& reclaim, int card);
 
-/// Whether the card can be the main card: compute capability 12.0, or unknown (nothing to check against).
+/// Whether the card can be the main card: compute capability 12.0 or 8.9, or unknown (nothing to check against).
 bool gpu_main_supported(const GpuCard& c);
-/// Whether the card can be a second card: as the main card, or 8.9 in a build with -DPEER_ADA=ON.
+/// Whether the card can be a second card: the same rule as the main card (the build's architectures are checked at
+/// start, build_archs.hpp).
 bool gpu_peer_supported(const GpuCard& c);
 
 /// "GPU 1 (RTX 5060 Ti)": the visible number the user types, and the name when known.

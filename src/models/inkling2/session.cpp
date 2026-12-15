@@ -187,6 +187,8 @@ bool Session::init(std::string& err) {
     if (m_.cards() > 1) {
         Lane& k = lane_[1];
         k.device = m_.card_device(1);
+        k.side_reads = side_reads_on(k.device);
+        k.tile_experts = tile_experts_on(k.device);
         k.guess_pf = guess_prefetch_fits(k.device);
         cudaSetDevice(k.device);
         bool sok = cudaStreamCreateWithFlags(&k.stream, cudaStreamNonBlocking) == cudaSuccess &&
@@ -324,6 +326,8 @@ bool Session::init(std::string& err) {
     static_cast<Scratch&>(*this) = sh_->x;
     lane_[0] = Lane{m_.device(), &sh_->x, stream_, ra_st_, pf_st_, ra_ev_, ra_join_, gs_ev_, pf_ev_, pf_join_, hand0_, ex_tally_,
                     rec_blobs_, rec_n_};
+    lane_[0].side_reads = side_reads_on(m_.device());
+    lane_[0].tile_experts = tile_experts_on(m_.device());
     lane_[0].win_ids = win_ids_;
     lane_[0].fl_st = fl_st_;
     lane_[0].fl_ev = fl_ev_;

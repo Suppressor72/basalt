@@ -228,6 +228,18 @@ bool Engine::move_routed_below(int64_t first, const char* why, std::string& e,
     }
     std::vector<uint8_t> in_ram((size_t) g.n_expert);
     std::vector<serve_loans::RoutedTrade> trades;
+    std::vector<serve_loans::IssuedTrade> issued;
+    // The cards still name each cold expert in its old slot, which an issued copy may have overwritten: they get the
+    // table without those entries at once.  With a loan still out the caller's table names slots that hold the
+    // loan's buffers until its lend loop runs, so that table waits for the caller's own upload.
+    auto give_up = [&](const std::string& why_failed) {
+        (void) cudaStreamSynchronize(adapt_stream);
+        (void) cudaGetLastError();
+        serve_loans::settle_trades(host_res.data(), (int32_t) g.n_expert, issued, false, basalt::core::kNotResident);
+        if (!issued.empty() && out_of.empty()) res_upload();
+        e = why_failed;
+        return false;
+    };
     for (int64_t l = 0; l < g.n_layers; ++l) {
         if (lay.has_per_expert(l)) continue;   // v8 per-expert slots have distinct byte sizes; skip tail trades
         const float* u = drive.d.usage.data() + (size_t) (l * g.n_expert);
@@ -241,10 +253,8 @@ bool Engine::move_routed_below(int64_t first, const char* why, std::string& e,
             const void* from = xcache.device_slot(t.from);
             cudaMemcpyKind kind = cudaMemcpyDeviceToDevice;
             if (t.from_ram) {
-                if ((from = srcp->blob(l, t.hot)) == nullptr) {
-                    e = "moving an expert out of the cache's tail: its RAM copy is gone";
-                    return false;
-                }
+                if ((from = srcp->blob(l, t.hot)) == nullptr)
+                    return give_up("moving an expert out of the cache's tail: its RAM copy is gone");
                 kind = cudaMemcpyHostToDevice;
                 ++from_ram;
             }

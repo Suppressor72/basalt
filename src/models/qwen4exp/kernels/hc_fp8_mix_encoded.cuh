@@ -190,6 +190,81 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads, 1
     }
 }
 
+// Below compute capability 9.0 (no TMA): down_small with its tiles staged by every thread with cp.async, in the layout
+// the tensor maps give (the 128-byte swizzle, a window's rows past its tokens zero), and its consumer warps' MMA chain
+// over the same stages: the same partials.
+template <class Sg, int Columns, int Stages = Sg::kSegmentK / 128>
+__global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads, 1) void down_small_cp(const std::uint8_t* xcodes,
+                                                                                              int columns,
+                                                                                              const std::uint8_t* wcodes,
+                                                                                              float* partials) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    __trap();   // compute capability 9.0+ runs down_small
+#else
+    using S = SmallDownSchedule<Sg, Columns, Stages>;
+    constexpr int Rows = S::kBlockRows, K = S::kBlockK;   // Stages is the template parameter (S::kStages)
+    constexpr int Steps = Sg::kSegmentK / K;
+    static_assert(Sg::kSegmentK % K == 0 && Sg::kRank % Rows == 0);
+    extern __shared__ __align__(128) unsigned char storage[];
+    auto* x = storage;
+    auto* w = x + Stages * Columns * K;
+    const int row = blockIdx.x / Sg::kSegmentPartitions * Rows;
+    const int first_k = blockIdx.x % Sg::kSegmentPartitions * Steps;
+    const int token0 = Sg::kTokenMajorPartials ? blockIdx.y * Columns : 0;
+    const auto stage = [&](int kt) {
+        const int slot = kt % Stages, k0 = (first_k + kt) * K;
+        for (int i = threadIdx.x; i < (Columns + Rows) * (K / 16); i += S::kThreads) {
+            const int r = i / (K / 16), b = i % (K / 16) * 16;
+            if (r < Columns) {
+                const bool valid = token0 + r < columns;
+                cp_async_zfill<16, Cache::cg>(x + (slot * Columns + r) * K + fp8_mma_shared_byte<S>(r, b),
+                                              xcodes + (std::size_t) (valid ? token0 + r : 0) * G::kTotal + k0 + b,
+                                              valid ? 16 : 0);
+            } else {
+                const int wr = r - Columns;
+                cp_async<16, Cache::cg>(w + (slot * Rows + wr) * K + fp8_mma_shared_byte<S>(wr, b),
+                                        wcodes + (std::size_t) (row + wr) * G::kTotal + k0 + b);
+            }
+        }
+        cp_commit();
+    };
+#pragma unroll
+    for (int kt = 0; kt < Stages && kt < Steps; ++kt) stage(kt);
+    const bool consumer = (int) threadIdx.x >= S::kProducerThreads;
+    const int warp = ((int) threadIdx.x - S::kProducerThreads) / 32, lane = threadIdx.x % 32;
+    float sum[S::kMmaTokens][S::kMmaRows][4]{};
+#pragma unroll
+    for (int kt = 0; kt < Steps; ++kt) {
+        if (kt + Stages <= Steps)
+            cp_wait<Stages - 1>();
+        else
+            cp_wait<0>();
+        __syncthreads();
+        if (consumer) fp8_mma_compute_stage<S>(x + (kt % Stages) * Columns * K, w + (kt % Stages) * Rows * K, sum, warp, lane);
+        __syncthreads();
+        if (kt + Stages < Steps) stage(kt + Stages);
+    }
+    if (!consumer) return;
+#pragma unroll
+    for (int mt = 0; mt < S::kMmaTokens; ++mt) {
+        const int token = warp / S::kWarpsRows * S::kWarpTokens + mt * 16 + lane / 4;
+#pragma unroll
+        for (int mr = 0; mr < S::kMmaRows; ++mr) {
+            const int r = warp % S::kWarpsRows * S::kWarpRows + mr * 8 + 2 * (lane % 4);
+            constexpr int TokenStride = Sg::kTokenMajorPartials ? Sg::kSegmentPartitions * Sg::kRank : Rows;
+            const int part = blockIdx.x % Sg::kSegmentPartitions;
+            auto* out = Sg::kTokenMajorPartials
+                            ? partials + ((token0 + token) * Sg::kSegmentPartitions + part) * Sg::kRank + row + r
+                            : partials + blockIdx.x * Columns * Rows + token * Rows + r;
+            if (token0 + token < columns)
+                *reinterpret_cast<float2*>(out) = make_float2(sum[mt][mr][0], sum[mt][mr][1]);
+            if (token0 + token + 8 < columns)
+                *reinterpret_cast<float2*>(out + 8 * TokenStride) = make_float2(sum[mt][mr][2], sum[mt][mr][3]);
+        }
+    }
+#endif
+}
+
 template <class Sg>
 inline int down_control_elements(int columns, bool injection) {
     return columns * Sg::kSegmentPartitions * (injection ? Sg::kStreams + 1 : 1);

@@ -1,5 +1,6 @@
 #include "gpu.hpp"
 
+#include "basalt/build_archs.hpp"
 #include "basalt/core/card_link.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
@@ -97,6 +98,23 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     if (!choice.warning.empty()) basalt::log::warn("basalt", "%s", choice.warning.c_str());
     // (one card: no context made here)
     if (!take_cards(choice.cards.size() > 1)) { basalt::log::error("basalt", "%s", choice.error.c_str()); return 2; }
+    // every chosen card needs device code of its own architecture in this build (build_archs.hpp; the view is narrowed
+    // by take_cards above, so d indexes this process's devices)
+    for (int d = 0; d < (int) choice.cards.size(); ++d) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            continue;   // device_info's own check stops the start then
+        }
+        if (!basalt::build_has_arch(major, minor)) {
+            const int i = choice.cards[(size_t) d];
+            basalt::log::error("basalt", "gpu: %s is sm_%d%d and this build has device code for %s only; build with "
+                                         "-DCMAKE_CUDA_ARCHITECTURES=\"120;89\" for Blackwell and Ada cards together",
+                               bp::gpu_label(visible, i).c_str(), major, minor, basalt::build_archs());
+            return 2;
+        }
+    }
     basalt::model::GpuCards& gc = o.gpus;
     int drv = 0, rt = 0;
     (void) cudaDriverGetVersion(&drv);

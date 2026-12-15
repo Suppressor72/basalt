@@ -148,6 +148,29 @@ struct Shared {
     bool alloc_scratch(InklingModel& m, Scratch& x, int dev, bool first, std::string& err);
 };
 
+// The guessed experts' prefetch and the read-ahead into L2 run from compute capability 9.0. Below it they cost a decode
+// pass more than they save: the side kernel takes the memory bandwidth the attention and the projections need, and an SM
+// holding its blocks changes its split of L1 and shared memory for the attention only once they end.
+inline bool side_reads_on(int device) {
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;
+    }
+    return major >= 9;
+}
+
+// The routed experts' tile kernels sum f16 products in fp32 from compute capability 9.0. Below it the grouped kernels,
+// whose NVFP4 gate/up products are int8, cost a decode window less (the MMA rate of f16 with fp32 sums is lower).
+inline bool tile_experts_on(int device) {
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;
+    }
+    return major >= 9;
+}
+
 // One card's side of a session's forward: its streams and events and its running counts of the experts' lookups. The first
 // card's are the session's own members (stream_, ...); the layer split's second card has its own.
 struct Lane {
@@ -160,6 +183,8 @@ struct Lane {
     unsigned long long* rec_blobs = nullptr;    // [visit][kAheadExperts] the experts each visit took in the last window
     int32_t* rec_n = nullptr;                   // [visit] how many
     bool ra_on = false, pf_on = false;
+    bool side_reads = true;                     // the experts' prefetch and read-ahead beside the attention and the glue
+    bool tile_experts = true;                   // NVFP4 / MXFP8 experts on the tile kernels (experts.cu), else grouped
     bool guess_pf = false;                      // the card guesses the next visit's experts into L2 (guess_prefetch_fits)
     int32_t* win_ids = nullptr;                 // [visit][kMaxRows][n_used] the last window's routed ids (with copies)
     // the next visit's input projection into L2 while a visit's merge waits on the CPU pool: its stream, fork and join

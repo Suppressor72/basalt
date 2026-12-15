@@ -16,6 +16,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 
 namespace basalt::models::inkling2 {
@@ -47,8 +48,22 @@ struct FusedSmem {
     float pacc[kGroup][kHeadDim];
 };
 
+// Thread-block clusters exist from compute capability 9.0: below it (the 8.9 build, or a device pass under 9.0) the
+// fused window attention traps and attention_window runs the preparation, the split and the combine (the same bits).
+#if defined(BASALT_ARCH_BELOW_SM90) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900)
+#define INK_NO_CLUSTER 1
+#endif
+#ifdef INK_NO_CLUSTER
+#define INK_CLUSTER_DIMS   // no cluster attribute below compute capability 9.0; the kernel traps if it is ever launched
+#else
+#define INK_CLUSTER_DIMS __cluster_dims__(1, 1, kClusterSplits)
+#endif
+
 template <bool FP8, bool INT8, int ROWS, bool NVFP4 = false>
-__global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps * 32) attn_fused_kernel(AttnPrep pa, AttnArgs a) {
+__global__ void INK_CLUSTER_DIMS __launch_bounds__(kWarps * 32) attn_fused_kernel(AttnPrep pa, AttnArgs a) {
+#ifdef INK_NO_CLUSTER
+    __trap();
+#else
     namespace cg = cooperative_groups;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     FusedSmem<ROWS>& fs = *reinterpret_cast<FusedSmem<ROWS>*>(smem_raw);
@@ -363,6 +378,25 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
     // here is a GPU-scope fence that waits for the q8_1 stores to be acknowledged); the merging blocks' remote loads
     // are complete, their values are in the stores above
     asm volatile("barrier.cluster.arrive.relaxed.aligned;\n\tbarrier.cluster.wait.aligned;" ::: "memory");
+#endif
+}
+
+// the current device has thread-block clusters (compute capability 9.0+), per device
+bool cluster_device() {
+    static std::atomic<signed char> known[64];   // per device: 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    signed char k = known[dev].load(std::memory_order_acquire);
+    if (k == 0) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        k = major >= 9 ? 2 : 1;
+        known[dev].store(k, std::memory_order_release);
+    }
+    return k == 2;
 }
 
 int launch_splits(int64_t max_keys, int slices) {

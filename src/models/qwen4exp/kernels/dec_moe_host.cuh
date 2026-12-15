@@ -5,14 +5,60 @@ namespace basalt::kernels {
 
 int dec_moe_route_blocks(int n_tok, int n_embd) { return 1 + (n_tok * n_embd + kDmThreads - 1) / kDmThreads; }
 
+namespace {
+bool g_dm_ada_on = false;
+bool g_dm_ada_stage = false;
+
+bool dm_ada_device() {
+    static signed char known[16] = {};   // 0: not asked yet, 1: compute capability 8.9, -1: another
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16) return false;
+    if (known[dev] == 0) {
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        known[dev] = major == 8 && minor == 9 ? 1 : -1;
+    }
+    return known[dev] > 0;
+}
+
+// the two kernels' case: no peer, no shared gate, x in 16-byte units (a staged share, when enabled, takes their kStage
+// instances)
+bool dm_ada_args(const DmRouteArgs& a) {
+    auto al16 = [](const void* p) { return p != nullptr && ((uintptr_t) p & 15u) == 0; };
+    // a.xq: the caller now leaves it null for tile layers (their experts read mixed_ directly); the Ada plan kernel
+    // quantizes into xq in its later blocks, so a null xq takes the upstream route kernel (its 1-block mode-1 form).
+    // a.xh: the Ada kernels publish q8_1 rows only; the f16-row form takes the upstream kernel too.
+    return g_dm_ada_on && (a.mode == 1 || a.mode == 2) && a.res1 == nullptr && a.n_x == 0 && a.peer_cap == 0 &&
+           a.sh_gw == nullptr && !a.kinds && !a.xh && a.xq != nullptr &&
+           a.pub_ctr == nullptr && al16(a.x) && al16(a.x_m) && (!a.rows || al16(a.xq_m)) && dm_ada_device();
+}
+}  // namespace
+
+void dec_moe_route_ada_enable(bool on, bool staged) {
+    g_dm_ada_on = on;
+    g_dm_ada_stage = staged;
+}
+
+bool dec_moe_route_ada(const DmRouteArgs& a) { return dm_ada_args(a); }
+
 void dec_moe_route(const DmRouteArgs& a, void* stream) {
     if (a.n_tok * a.k > kDmCap || a.n_embd % kDmThreads != 0) {
         basalt::log::error("basalt", "dec_moe_route: %d entries / n_embd %d", a.n_tok * a.k, a.n_embd);
         std::exit(1);
     }
-    const int blocks = (a.mode == 1 && a.xq == nullptr && a.sh_gw == nullptr) ? 1 : dec_moe_route_blocks(a.n_tok, a.n_embd);
-    const dim3 grid((unsigned) blocks);
-    dm_route_kernel<<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
+    if (dm_ada_args(a)) {
+        // the Ada kernels' blocks past the first quantize the rows, so they keep the full route grid
+        const dim3 agrid((unsigned) dec_moe_route_blocks(a.n_tok, a.n_embd));
+        const dim3 rg = a.rows ? agrid : dim3(1);
+        if (a.mode == 1) dm_plan_ada_kernel<<<agrid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
+        else dm_ring_ada_kernel<<<rg, kDmThreads, 0, (cudaStream_t) stream>>>(a);
+    } else {
+        const int blocks = (a.mode == 1 && a.xq == nullptr && a.sh_gw == nullptr) ? 1 : dec_moe_route_blocks(a.n_tok, a.n_embd);
+        const dim3 grid((unsigned) blocks);
+        dm_route_kernel<<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
+    }
     check("dec_moe_route");
 }
 

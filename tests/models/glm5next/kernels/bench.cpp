@@ -87,7 +87,7 @@ int main() {
     for (int d = 0; d < n_gpus; ++d) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
-        if (prop.major == 12 && cudaSetDevice(d) == cudaSuccess) {
+        if ((prop.major == 12 || (prop.major == 8 && prop.minor == 9)) && cudaSetDevice(d) == cudaSuccess) {
             have = true;
             break;
         }

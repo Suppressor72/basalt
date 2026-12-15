@@ -119,17 +119,35 @@ using Bulk = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
 // same K order per output
 using Narrow = Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 2, Fp8MmaRaster::RowFast>;
 
+// Below compute capability 9.0 (tma_device()): the cp.async kernel on the TMA schedule's tile, warps and stages, its
+// consumer warps loading the stages themselves; the same fragments and sums.
+template <class T>
+using CpAsync = Fp8A8MmaSchedule<T::kBlockTokens, T::kBlockRows, T::kBlockK, T::kWarpsTokens, T::kWarpsRows, T::kStages,
+                                 T::kMinBlocksPerSm, Cache::cg, Cache::cg, Fp8MmaFragmentPipeline::PingPong, T::kRaster,
+                                 T::kRasterGroupRows>;
+
 template <class Output>
 void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
+    if (!tma_device()) {
+        if (g.tokens <= 32 || g.rows % 128 != 0)
+            launch_fp8_a8_mma<CpAsync<Thin>>(p, out, LinearIdentityEpilogue{}, s);
+        else if (g.tokens <= 256)
+            launch_fp8_a8_mma<CpAsync<Mid>>(p, out, LinearIdentityEpilogue{}, s);
+        else
+            launch_fp8_a8_mma<CpAsync<Bulk>>(p, out, LinearIdentityEpilogue{}, s);
+        return;
+    }
     if (g.tokens <= 32 || g.rows % 128 != 0)
         launch_fp8_a8_tma_mma<Thin>(p, out, LinearIdentityEpilogue{}, s);
     else if (g.tokens <= 256)
         launch_fp8_a8_tma_mma<Mid>(p, out, LinearIdentityEpilogue{}, s);
     else if constexpr (std::is_same_v<Output, LinearF32Output>) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         if (g.rows == 256)
             launch_fp8_a8_tma_mma<Narrow>(p, out, LinearIdentityEpilogue{}, s);
         else
+#endif
             launch_fp8_a8_tma_mma<Bulk>(p, out, LinearIdentityEpilogue{}, s);
     } else
         launch_fp8_a8_tma_mma<Bulk>(p, out, LinearIdentityEpilogue{}, s);
@@ -177,6 +195,10 @@ void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
     }
     const auto launch = [&]<class Schedule> {
         using S = Schedule;
+        if (!tma_device()) {
+            launch_fp8_a8_mma<CpAsync<S>>(p, out, SwiGluTokenMajorMmaEpilogue{}, stream, SwiGluTokenMajorMmaRows<CpAsync<S>>{});
+            return;
+        }
         launch_fp8_a8_tma_mma<S>(p, out, SwiGluTokenMajorMmaEpilogue{}, stream, nullptr, SwiGluTokenMajorMmaRows<S>{});
     };
     if (g.tokens <= 256)
@@ -199,10 +221,12 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
         launch_fp8_a8_mma<S>(p, out, SharedA8Epilogue{}, stream);
     } else if (g.tokens <= 256) {
         using S = Fp8A8TmaMmaSchedule<32, 64, 128, 1, 4, 2, 2>;
-        launch_fp8_a8_tma_mma<S>(p, out, SharedA8Epilogue{}, stream, nullptr);
+        if (!tma_device()) launch_fp8_a8_mma<CpAsync<S>>(p, out, SharedA8Epilogue{}, stream);
+        else launch_fp8_a8_tma_mma<S>(p, out, SharedA8Epilogue{}, stream, nullptr);
     } else {
         using S = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>;
-        launch_fp8_a8_tma_mma<S>(p, out, SharedA8Epilogue{}, stream, nullptr);
+        if (!tma_device()) launch_fp8_a8_mma<CpAsync<S>>(p, out, SharedA8Epilogue{}, stream);
+        else launch_fp8_a8_tma_mma<S>(p, out, SharedA8Epilogue{}, stream, nullptr);
     }
 }
 

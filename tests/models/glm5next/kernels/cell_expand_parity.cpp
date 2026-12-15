@@ -169,9 +169,9 @@ int main() {
     for (int d = 0; d < n_gpus; ++d) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
-        if (prop.major == 12 && cudaSetDevice(d) == cudaSuccess) { have = true; break; }
+        if ((prop.major == 12 || (prop.major == 8 && prop.minor == 9)) && cudaSetDevice(d) == cudaSuccess) { have = true; break; }
     }
-    if (!have) { std::printf("SKIP: no sm_120 device\n"); return 77; }
+    if (!have) { std::printf("SKIP: no sm_120 or sm_89 device\n"); return 77; }
 
     Lcg rng;
     run_case("k4-tail", 3, 40, 4, 12, true, rng);

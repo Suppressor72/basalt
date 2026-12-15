@@ -200,6 +200,11 @@ void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K
 // One handle made ahead of time per device, taken by the first Gemm that starts there.
 cublasHandle_t g_prepared[16] = {};
 
+// The free memory a warm-up leaves the card's other users: a warm-up that would take more is skipped, because a driver
+// that pages allocations out to system memory to fit it (WDDM) stalls the prompt that touches them for far longer than
+// the kernel load the warm-up saves.
+constexpr size_t kWarmLeave = 4ull << 30;
+
 // A token's output must not depend on how many rows share its launch (#132).  cuBLAS picks the kernel, its tiles and
 // its K split from the whole problem shape, T included, so the same token row got different bits from a 37-row chunk
 // than from a 512-row one.  One algorithm is therefore chosen per weight shape (types, N, K, ldy) at the width a full

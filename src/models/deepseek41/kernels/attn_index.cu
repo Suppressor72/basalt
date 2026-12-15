@@ -121,9 +121,41 @@ void kv_window_batch(const float* kv_raw, const float* norm_w, const int32_t* po
 }
 
 namespace {
+// Whether the current device runs index_key_kernel's cluster form: compute capability 9.0 or up, in a build with code
+// for it. Otherwise index_key_block_kernel computes the same key.
+bool key_clusters() {
+#ifdef BASALT_ARCH_BELOW_SM90
+    return false;
+#else
+    static std::atomic<signed char> known[64];   // per device: 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    signed char k = known[dev].load(std::memory_order_acquire);
+    if (k == 0) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        k = major >= 9 ? 2 : 1;
+        known[dev].store(k, std::memory_order_release);
+    }
+    return k == 2;
+#endif
+}
+
 // The index keys of the groups the call closed.
 void index_keys(const CompressArgs& a, const float* pre, const int32_t* row_of, const int32_t* pos, int n_tokens,
                 cudaStream_t s) {
+    if (!key_clusters()) {
+        index_key_block_kernel<<<n_tokens, 256, 0, s>>>(pre, row_of, pos, a.ratio, a.rms_eps, a.w_idx_k, a.idx_k_norm_w,
+                                                        a.rope_freq, a.comp_ik, a.format == CacheFormat::Fp8);
+        check_launch("index_key");
+        return;
+    }
     index_key_kernel<<<dim3(kKeyBlocks, n_tokens), 32 * kKeyRows, 0, s>>>(pre, row_of, pos, a.ratio, a.rms_eps, a.w_idx_k,
                                                                           a.idx_k_norm_w, a.rope_freq, a.comp_ik,
                                                                           a.format == CacheFormat::Fp8);

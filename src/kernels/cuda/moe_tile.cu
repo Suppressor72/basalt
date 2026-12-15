@@ -7,6 +7,7 @@
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/tma_device.hpp"
 #include "basalt/log.hpp"
 #include "kernels/cuda/expert_tma.cuh"
 
@@ -284,6 +285,43 @@ void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, 
                        h, y);
 }
 
+// Below compute capability 9.0 (no mbarrier try_wait, no async-proxy fence): expert_tile.cuh's own kernels on the rows
+// kernel's f16 rows, the same bits as the pipelined ones. Few pairs take 8-entry tiles of 64 rows over three stages,
+// more 16-entry tiles over six; the down keeps the small shape, its finish in combine.
+constexpr int kAdaDeepPairs = 128;
+template<int K> using AdaSmall = xt::Cfg<xt::kNvfp4, K, 8, 64, 3>;
+template<int K> using AdaDeep = xt::Cfg<xt::kNvfp4, K, 16, 64, 6>;
+template<int K> using AdaSmallMx = xt::Cfg<xt::kMxfp8, K, 8, 64, 3>;   // fault2 fix: MXFP8 TY on Ada (was parsed as NVFP4)
+template<int K> using AdaDeepMx = xt::Cfg<xt::kMxfp8, K, 16, 64, 6>;
+
+template<class C, class Kern>
+void prepare_ada(Kern* kern) {
+    static thread_local int set_dev = -1;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (set_dev != dev) {
+        cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
+        set_dev = dev;
+    }
+}
+
+template<class C, int TY>
+void gate_up_ada(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
+    auto* kern = xt::gate_up_kernel<TY, kHidden, C>;
+    prepare_ada<C>(kern);
+    const int tiles = xt::max_tiles(p.pairs, e.n_expert, C::TT);
+    launch_pdl(kern, dim3((unsigned) (tiles * (2 * kFf / C::ROWS))), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
+}
+
+template<class C, int TY>
+void down_ada(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
+    auto* kern = xt::down_kernel<TY, kFf, C, NoFinish>;
+    prepare_ada<C>(kern);
+    const int tiles = xt::max_tiles(p.pairs, e.n_expert, C::TT);
+    launch_pdl(kern, dim3((unsigned) (tiles * (kHidden / C::ROWS))), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y,
+               NoFinish{}, false);
+}
+
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
     if (e.hidden != kHidden || (e.ff != kFf && e.ff != 256) || e.n_expert <= 0 || e.n_expert > xt::kMaxGroups ||
         p.pairs > kPlanMaxPairs || (e.type != xt::kNvfp4 && e.type != xt::kMxfp8)) {
@@ -299,7 +337,19 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe gate_up_tile");
     const cudaStream_t s = (cudaStream_t) stream;
-    if (e.type == xt::kMxfp8) {
+    if (!tma_device()) {
+        const int words = rows * kHidden / 2;
+        if (e.type == xt::kMxfp8) {   // fault2 fix: MXFP8 packs take the MXFP8 TY + bf16 rows on Ada too
+            launch_pdl(rows_bf16_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words,
+                       reinterpret_cast<uint32_t*>(xh));
+            if (p.pairs < kAdaDeepPairs) gate_up_ada<AdaSmallMx<kHidden>, xt::kMxfp8>(e, p, xh, h, s);
+            else gate_up_ada<AdaDeepMx<kHidden>, xt::kMxfp8>(e, p, xh, h, s);
+        } else {
+            launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
+            if (p.pairs < kAdaDeepPairs) gate_up_ada<AdaSmall<kHidden>, xt::kNvfp4>(e, p, xh, h, s);
+            else gate_up_ada<AdaDeep<kHidden>, xt::kNvfp4>(e, p, xh, h, s);
+        }
+    } else if (e.type == xt::kMxfp8) {
         const int words = rows * kHidden / 2;
         launch_pdl(rows_bf16_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words,
                    reinterpret_cast<uint32_t*>(xh));
@@ -330,7 +380,10 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe down_tile");
     const cudaStream_t s = (cudaStream_t) stream;
-    if (e.type == xt::kMxfp8) {
+    if (!tma_device()) {   // fault2 fix: same TY split as gate_up (down keeps the small shape)
+        if (e.type == xt::kMxfp8) down_ada<AdaSmallMx<kFf>, xt::kMxfp8>(e, p, h, y, s);
+        else down_ada<AdaSmall<kFf>, xt::kNvfp4>(e, p, h, y, s);
+    } else if (e.type == xt::kMxfp8) {
         if (e.ff == 256) {
             if (p.pairs < kMxNarrow) mx_down_one<256, MxNarrow<256>>(e, p, h, y, s);
             else if (p.pairs < kMxMid) mx_down_one<256, MxSmall<256>>(e, p, h, y, s);
