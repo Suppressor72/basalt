@@ -360,18 +360,19 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         check("moe gate_up_tile");
         return;
     }
-    if (compact_sm()) {
+    else if (compact_sm()) {
         launch_rows_f16(x, rows, xh, s);
         if (p.pairs < kCompactGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
         else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMidCompact>(e, p, xh, h, s);
         else gate_up_one<GateUpCompact>(e, p, xh, h, s);
-    } else if (p.pairs <= kSmallGateUp) {
+    } else if (p.pairs <= kSmallGateUp) {>>>>>>> e0d0ed036 (port: chain moe_tile Ada branches as else-if over the NVFP4 tail)
         gate_up_one<GateUpSmall>(e, p, x, h, s);
     } else {
         launch_rows_f16(x, rows, xh, s);
         if (p.pairs <= kBulkGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
         else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMid>(e, p, xh, h, s);
         else gate_up_one<GateUp>(e, p, xh, h, s);
+    }
     }
     check("moe gate_up_tile");
 }
@@ -398,7 +399,7 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
         check("moe down_tile");
         return;
     }
-    if (e.ff == 256) {
+    else if (e.ff == 256) {
         if (p.pairs < kWideDown) down_one<256, Down256>(e, p, h, y, s);
         else down_one<256, DownWide256>(e, p, h, y, s);
     } else if (compact_sm()) {
@@ -407,9 +408,10 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
     } else if (p.pairs <= kSmallDown) {
         down_one<kFf, DownBulk64>(e, p, h, y, s);
     } else if (p.pairs <= kMidDown) {
-        down_one<kFf, DownBulk128>(e, p, h, y, s);
+        down_one<kFf, DownBulk128>(e, p, h, y, s);>>>>>>> e0d0ed036 (port: chain moe_tile Ada branches as else-if over the NVFP4 tail)
     } else {
         down_one<kFf, DownBulk64T16>(e, p, h, y, s);
+    }
     }
     check("moe down_tile");
 }
