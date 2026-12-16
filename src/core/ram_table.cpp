@@ -62,12 +62,12 @@ uint64_t table_fingerprint(const std::string& path, uint64_t fsize, uint64_t off
 }  // namespace
 
 bool RamTable::open(const std::string& path, uint64_t offset, uint64_t bytes, const char* part, LoadPlan& plan,
-                    std::string& err) {
-    return open_shared(path, offset, bytes, part, plan, SharedRamRegion::env_group(), err);
+                    std::string& err, bool defer_attach) {
+    return open_shared(path, offset, bytes, part, plan, SharedRamRegion::env_group(), err, defer_attach);
 }
 
 bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t bytes, const char* part, LoadPlan& plan,
-                           const std::string& share_group, std::string& err) {
+                           const std::string& share_group, std::string& err, bool defer_attach) {
     close();
     err.clear();
     if (bytes == 0) return true;
@@ -123,14 +123,32 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
             std::string held_how;
             held_ = hold_ram(data_, bytes, held_how);
             if (held_) hold_bytes_ = bytes;
-            attached_ = false;   // pending until await_ready(): the owner's bytes may still be loading
-            pending_attach_ = true;
-            pending_path_ = path;
-            pending_part_ = part;
-            pending_offset_ = offset;
-            basalt::log::info("basalt", "%s %.2f GiB: shared RAM mapped (key=%s) in %.1f s (%s), owner read pending",
-                              part, gib, key.c_str(), seconds_since(t0), held_ ? held_how.c_str() : "shared resident");
-            return true;
+            if (defer_attach) {
+                // Map now, wait later (await_ready): this engine's own load work overlaps the owner's
+                // populate pass instead of blocking here at planning time. Nothing reads data() until
+                // await_ready() has published the owner's bytes (or the private fallback there).
+                attached_ = false;   // pending until await_ready()
+                pending_attach_ = true;
+                pending_path_ = path;
+                pending_part_ = part;
+                pending_offset_ = offset;
+                basalt::log::info("basalt", "%s %.2f GiB: shared RAM mapped (key=%s) in %.1f s (%s), owner read pending",
+                                  part, gib, key.c_str(), seconds_since(t0), held_ ? held_how.c_str() : "shared resident");
+                return true;
+            }
+            if (shared_.await_ready()) {
+                attached_ = true;
+                basalt::log::info("basalt", "%s %.2f GiB: attached to shared RAM (key=%s) in %.1f s (%s), skipping duplicate read",
+                                  part, gib, key.c_str(), seconds_since(t0), held_ ? held_how.c_str() : "shared resident");
+                return true;
+            }
+            if (hold_bytes_ > 0) release_ram(data_, hold_bytes_);
+            shared_.close();
+            data_ = nullptr;
+            hold_bytes_ = 0;
+            held_ = false;
+            attached_ = false;
+            bytes_ = 0;
         }
         basalt::log::warn("basalt", "%s shared RAM unavailable; falling back to private RAM", part);
     }
