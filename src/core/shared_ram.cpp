@@ -108,16 +108,19 @@ bool SharedRamRegion::open(const std::string& key, uint64_t capacity, const char
         capacity_ = capacity;
         is_owner_ = true;
         ready_marked_ = false;
+        label_ = label ? label : "";
         return true;
     }
 
-    // Attacher: verify header matches before waiting for owner completion.
-    // Spin briefly in case owner just mapped and is still writing header fields.
+    // Attacher: verify the header matches; the wait for the owner's bytes is deferred to await_ready()
+    // so the attacher can do its own load work while the owner populates the region. Header fields are
+    // written before the owner starts accepting, and the fd arrives only then, so they are already
+    // visible here; spin briefly in case the owner just mapped and is still writing them.
     for (int i = 0; i < 50 && hdr->magic != kMagic; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     const bool ok = (hdr->magic == kMagic && hdr->version == kVersion && hdr->capacity == capacity);
-    if (!ok || !wait_for_ready(hdr, label)) {
+    if (!ok) {
         reg->close();
         return false;
     }
@@ -125,6 +128,15 @@ bool SharedRamRegion::open(const std::string& key, uint64_t capacity, const char
     data_ = static_cast<uint8_t*>(region_->base()) + hdr_align;
     capacity_ = capacity;
     is_owner_ = false;
+    ready_marked_ = false;
+    label_ = label ? label : "";
+    return true;
+}
+
+bool SharedRamRegion::await_ready() {
+    if (!region_ || is_owner_ || ready_marked_) return ready_marked_ || is_owner_;
+    auto* hdr = static_cast<Header*>(region_->base());
+    if (!wait_for_ready(hdr, label_.c_str())) return false;
     ready_marked_ = true;
     return true;
 }

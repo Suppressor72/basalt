@@ -531,7 +531,11 @@ private:
         std::vector<uint64_t> bounds;   ///< where a refused registration may be cut
     } pending_complement_;
     /// Pins the landed copy: registered (mapped) where the driver takes it, the rest locked in the working set.
-    void pin_landed_complement();
+    /// False only when a deferred shared attach had to fall back to a private copy and that read failed.
+    bool pin_landed_complement(std::string& err);
+    /// Shared attacher: wait for the owner's complement bytes (deferred from plan time so this replica's
+    /// own load pass overlaps the owner's), falling back to a private canonical copy read here on failure.
+    bool await_complement_shared(bool pin, std::string& err);
     /// Frees a copy whose reads failed.
     void release_complement();
     std::vector<const uint8_t*> override_;    ///< staged exchanges: an evicted expert read from its exchange buffer

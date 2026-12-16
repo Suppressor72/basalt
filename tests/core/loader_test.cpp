@@ -216,6 +216,8 @@ void ram_table_shared(const TestFile& f) {
     check(loader.run(owner_plan, err), "ram table shared: owner load run");
     t.join();
     check(attach_ok, "ram table shared: attacher open");
+    check(!attacher.attached(), "ram table shared: attacher is pending until awaited");
+    check(attacher.await_ready(attach_err), "ram table shared: attacher await");
     check(attacher.attached() && attach_plan.empty() && attach_plan.counted() == 0,
           "ram table shared: attacher queues no duplicate read");
     check(attacher.data() != nullptr && attacher.bytes() == bytes &&
@@ -278,6 +280,7 @@ int proc_child_table(const TestFile& f, uint64_t off, uint64_t bytes, const std:
     LoadPlan plan;
     std::string err;
     if (!t.open_shared(f.path, off, bytes, RamTable::kNgramPart, plan, group, err)) return 3;
+    if (!t.await_ready(err)) return 6;   // deferred attach: bytes are readable only from here on
     const uint64_t counted = plan.counted();
     const int attached = t.attached() ? 1 : 0;
     if (counted > 0) {
@@ -356,8 +359,8 @@ void ram_table_shared_owner_death(const TestFile& f) {
     check(owner > 0 && proc_exit_code(owner) == 9, "proc death: owner died with its code");
     check(attacher > 0 && proc_exit_code(attacher) == 0, "proc death: attacher still succeeds");
     const std::string r = proc_read_file(result);
-    check(r.find("attached=0 counted=" + std::to_string(bytes)) != std::string::npos,
-          "proc death: attacher fell back to a private copy and queued the read");
+    check(r.find("attached=0 ") != std::string::npos,
+          "proc death: attacher fell back to a private copy inside await_ready");
     check(r.find("ok=1") != std::string::npos, "proc death: fallback bytes are exact");
     std::filesystem::remove(sig, ec);
     std::filesystem::remove(result, ec);
@@ -394,6 +397,7 @@ void ram_table_shared_survivor(const TestFile& f) {
         LoadPlan plan;
         std::string err;
         if (!t.open_shared(f.path, off, bytes, RamTable::kNgramPart, plan, group, err)) ::_exit(3);
+        if (!t.await_ready(err)) ::_exit(6);
         const uint64_t counted = plan.counted();
         const int attached = t.attached() ? 1 : 0;
         const int ok1 = proc_bytes_ok(t, f, off, bytes) ? 1 : 0;
@@ -451,8 +455,8 @@ void ram_table_shared_owner_zombie(const TestFile& f) {
     check(attacher > 0 && proc_exit_code(attacher) == 0, "proc zombie: attacher succeeds without a reap");
     check(owner > 0 && proc_exit_code(owner) == 9, "proc zombie: owner died with its code");
     const std::string r = proc_read_file(result);
-    check(r.find("attached=0 counted=" + std::to_string(bytes)) != std::string::npos,
-          "proc zombie: attacher fell back to a private copy");
+    check(r.find("attached=0 ") != std::string::npos,
+          "proc zombie: attacher fell back to a private copy inside await_ready");
     check(r.find("ok=1") != std::string::npos, "proc zombie: fallback bytes are exact");
     std::filesystem::remove(sig, ec);
     std::filesystem::remove(result, ec);
@@ -847,13 +851,13 @@ void shared_ram_region() {
     std::memset(owner.data(), 0x5A, 4096);
     owner.data()[kCap - 1] = 0xA5;
 
-    // Attacher waits until owner calls mark_ready(), then sees identical bytes.
+    // Attacher maps at once, awaits the owner's mark_ready(), then sees identical bytes.
     std::atomic<bool> attach_ok{false};
     std::atomic<bool> attach_is_owner{true};
     std::atomic<bool> attach_bytes_ok{false};
     std::thread attacher_thread([&] {
         SharedRamRegion att;
-        if (att.open(key, kCap, "test region")) {
+        if (att.open(key, kCap, "test region") && att.await_ready()) {
             attach_ok.store(true);
             attach_is_owner.store(att.is_owner());
             attach_bytes_ok.store(att.data()[0] == 0x5A && att.data()[4095] == 0x5A && att.data()[kCap - 1] == 0xA5);
@@ -878,7 +882,7 @@ void shared_ram_region() {
     std::atomic<bool> abort_att_res{true};
     std::thread abort_att([&] {
         SharedRamRegion att;
-        abort_att_res.store(att.open(fail_key, kCap, "abort region"));
+        abort_att_res.store(att.open(fail_key, kCap, "abort region") && att.await_ready());
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
     abort_owner.close();

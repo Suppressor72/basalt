@@ -28,10 +28,15 @@ public:
     /// Opens (owner) or attaches to the shared region `key` of `capacity` bytes (payload aligned for OS/THP).
     /// On success:
     /// - If `is_owner()` is true: caller must populate `data()` and call `mark_ready()` once populated.
-    /// - If `is_owner()` is false: `open()` has already waited for the owner's `mark_ready()`, so `data()` holds the
-    ///   populated bytes immediately.
-    /// Returns false if shared backing is unavailable, capacity mismatches, or the owner failed before becoming ready.
+    /// - If `is_owner()` is false: the mapping is live but the owner's bytes may still be loading;
+    ///   call `await_ready()` before reading `data()`. Attachment itself does not block, so a sibling
+    ///   engine can do its own load work while the owner populates the region.
+    /// Returns false if shared backing is unavailable or capacity mismatches.
     bool open(const std::string& key, uint64_t capacity, const char* label);
+
+    /// Attacher: wait until the owner publishes `mark_ready()` (false on owner failure or timeout).
+    /// Owner and already-ready regions return true immediately.
+    bool await_ready();
 
     /// Signals waiting attachers that the owner has finished populating `data()`.
     void mark_ready();
@@ -39,6 +44,7 @@ public:
     void close();
 
     bool valid() const { return data_ != nullptr; }
+    bool ready() const { return ready_marked_; }
     bool is_owner() const { return is_owner_; }
     uint8_t* data() const { return data_; }
     uint64_t capacity() const { return capacity_; }
@@ -49,6 +55,7 @@ private:
     uint64_t capacity_ = 0;
     bool is_owner_ = false;
     bool ready_marked_ = false;
+    std::string label_;
 };
 
 }  // namespace basalt::core

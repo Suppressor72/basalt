@@ -602,10 +602,9 @@ bool FileExpertSource::plan_cache_complement(
     pending_complement_ = PendingComplement{0, false, note, pin, pin_t0, alloc_s, read_bytes, lend, n_slots,
                                             lend_from_slot, additional_gpu_pairs.size(), arena != nullptr && pin,
                                             register_arena, std::move(bounds)};
-    load_plan.after_reads([this](std::string&) {
+    load_plan.after_reads([this](std::string& err) {
         if (complement_shared_.valid() && complement_shared_.is_owner()) complement_shared_.mark_ready();
-        pin_landed_complement();
-        return true;
+        return pin_landed_complement(err);
     });
     complement_arena_ = arena;
     complement_allocation_ = std::move(allocation);
@@ -638,10 +637,54 @@ bool FileExpertSource::plan_cache_complement(
     return true;
 }
 
-void FileExpertSource::pin_landed_complement() {
+bool FileExpertSource::await_complement_shared(bool pin, std::string& err) {
+    if (!complement_shared_.valid() || complement_shared_.is_owner() || complement_shared_.ready()) return true;
+    if (complement_shared_.await_ready()) return true;
+    // The owner never published its bytes: fall back to a private canonical copy, read synchronously
+    // here (the start's pass has already run, or is at its steps, where no loader workers are active).
+    basalt::log::warn("basalt", "FileExpertSource: shared RAM cache complement attach failed; falling back to private RAM");
+    complement_shared_.close();
+    const uint64_t bytes = complement_bytes_;
+    void* priv = nullptr;
+    if (pin && complement_allocation_.allocate(bytes, true, !pin_reaches_cma(bytes))) {
+        priv = complement_allocation_.data();
+        pending_complement_.register_arena = true;
+    } else {
+        priv = platform::alloc_aligned((size_t) bytes, 2ull << 20);
+        pending_complement_.register_arena = false;   // locked in the working set instead, as in the plan path
+    }
+    if (priv == nullptr) {
+        err = "FileExpertSource: private complement fallback allocation failed";
+        return false;
+    }
+    LoadPlan plan;
+    const int fd = plan.file(path_);
+    for (int64_t layer = 0; layer < n_layers_; ++layer)
+        for (int64_t expert = 0; expert < n_expert_; ++expert) {
+            const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+            if (complement_offsets_[index] == kNoComplement) continue;
+            LoadItem it;
+            it.file = fd;
+            it.off = file_off_ + blob_off_at(layer, expert);
+            it.bytes = blob_bytes_at(layer, expert);
+            it.host = (uint8_t*) priv + complement_offsets_[index];
+            plan.add(it);
+        }
+    Loader loader;
+    if (!loader.run(plan, err)) return false;
+    complement_arena_ = priv;
+    complement_host_ = (const uint8_t*) priv;
+    complement_device_ = nullptr;
+    complement_slice_at_.clear();
+    complement_slice_dev_.clear();
+    return true;
+}
+
+bool FileExpertSource::pin_landed_complement(std::string& err) {
     PendingComplement& pc = pending_complement_;
-    if (!pc.pin_after_reads) return;
+    if (!pc.pin_after_reads) return true;
     pc.pin_after_reads = false;
+    if (!await_complement_shared(true, err)) return false;
     void* arena = complement_arena_;
     const uint64_t bytes = complement_bytes_;
     const uint8_t* device = nullptr;
@@ -691,6 +734,7 @@ void FileExpertSource::pin_landed_complement() {
     complement_partial_ = partial_pin > 0;
     complement_locked_ = locked;
     complement_lock_off_ = lock_off;
+    return true;
 }
 
 uint64_t FileExpertSource::pin_pending() const {
@@ -726,6 +770,8 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
     const bool pin = pc.pin;
     const bool lend = pc.lend;
     const int64_t n_slots = pc.n_slots, lend_from_slot = pc.lend_from_slot;
+    // the non-pin path never reaches pin_landed_complement: defer the shared wait to here instead
+    if (!await_complement_shared(pin, err)) return false;
     if (!unbuffered) basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
     basalt::log::info("basalt", "FileExpertSource: cache complement: allocation %.1f s, registration %.1f s, %.2f GB read in "
                  "the start's pass (%s)", pc.alloc_s, pc.reg_s, (double) pc.read_bytes / 1e9, unbuffered ? "unbuffered" : "buffered");
