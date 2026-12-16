@@ -1058,6 +1058,11 @@ void test_shared_complement_heterogeneous() {
     require(attacher.spares_free() == 0, "shared complement must have zero mutable spare places");
     require(attacher.blob(0, 1)[0] == 'B' && attacher.blob(0, 2)[0] == 'C',
             "attacher canonical complement bytes mismatch (expert 1 is owner-core, attacher-backed)");
+    require(owner.resident_blob(0, 1) == nullptr || owner.resident_blob(0, 1) != attacher.resident_blob(0, 1),
+            "owner core expert 1 must not resolve through the shared complement view");
+    const uint8_t* attacher_b = attacher.resident_blob(0, 1);
+    require(attacher_b != nullptr && attacher_b[0] == 'B',
+            "attacher resident bytes for expert 1 must come from its complement view");
 
     attacher.close();
     owner.close();

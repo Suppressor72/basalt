@@ -406,16 +406,23 @@ bool FileExpertSource::plan_cache_complement(
     // expert (a sibling may back experts this replica keeps core-only); the region is larger than the packed
     // complement by exactly those core experts. An explicit --resident-budget-gib keeps the packed key: the
     // full region would grow past the budget the packed copy was sized to.
-    const bool shared_canonical = !share_group.empty() && bytes > 0 && explicit_budget == 0;
+    bool shared_canonical = !share_group.empty() && bytes > 0 && explicit_budget == 0;
     std::vector<uint64_t> canonical;
     uint64_t region_bytes = bytes;
+    const std::vector<uint64_t> packed_offsets = shared_canonical ? offsets : std::vector<uint64_t>();
+    const uint64_t packed_bytes = bytes;   // restored if the shared region cannot be used (see below)
     if (shared_canonical) {
         canonical.reserve(offsets.size());
         uint64_t at = 0;
         for (int64_t layer = 0; layer < n_layers_; ++layer)
             for (int64_t expert = 0; expert < n_expert_; ++expert) {
                 canonical.push_back(at);
-                at += size_at(layer, expert);
+                const uint64_t stride_bytes = size_at(layer, expert);
+                if (at > std::numeric_limits<uint64_t>::max() - stride_bytes) {
+                    err = "FileExpertSource: canonical complement size overflows";
+                    return false;
+                }
+                at += stride_bytes;
             }
         region_bytes = at;
         for (size_t i = 0; i < offsets.size(); ++i)
@@ -449,10 +456,20 @@ bool FileExpertSource::plan_cache_complement(
         arena = nullptr;
     };
     if (bytes > 0 && !share_group.empty()) {
-        const std::string key = SharedRamRegion::make_key(
-            share_group, "exp",
-            shared_canonical ? complement_fingerprint(path_, file_off_, region_bytes, canonical)
-                             : complement_fingerprint(path_, file_off_, bytes, offsets));
+        uint64_t fingerprint = shared_canonical
+                                   ? complement_fingerprint(path_, file_off_, region_bytes, canonical)
+                                   : complement_fingerprint(path_, file_off_, bytes, offsets);
+        if (shared_canonical) {
+            // canonical strides can coincide for different exact blob sizes/extents: hash those too, so an
+            // attacher never accepts an owner's region laid out for different source bytes
+            for (int64_t layer = 0; layer < n_layers_; ++layer)
+                for (int64_t expert = 0; expert < n_expert_; ++expert) {
+                    uint64_t extent_off = blob_off_at(layer, expert), extent_bytes = blob_bytes_at(layer, expert);
+                    fingerprint = fnv1a_bytes(fingerprint, &extent_off, sizeof(extent_off));
+                    fingerprint = fnv1a_bytes(fingerprint, &extent_bytes, sizeof(extent_bytes));
+                }
+        }
+        const std::string key = SharedRamRegion::make_key(share_group, "exp", fingerprint);
         if (complement_shared_.open(key, ram_padded(region_bytes), "cache complement")) {
             arena = complement_shared_.data();
             host = static_cast<const uint8_t*>(arena);
@@ -473,6 +490,30 @@ bool FileExpertSource::plan_cache_complement(
                               "FileExpertSource: shared RAM cache complement unavailable (%llu bytes, key=%s); falling back to private RAM",
                               (unsigned long long) region_bytes, key.c_str());
         }
+    }
+    if (shared_canonical && !complement_shared_.valid()) {
+        // shared open failed: restore the packed plan so the private fallback below keeps its packed
+        // footprint and read set instead of the full canonical region
+        offsets = packed_offsets;
+        region_bytes = packed_bytes;
+        spare_at = packed_bytes;
+        shared_canonical = false;
+    } else if (shared_canonical && complement_shared_.is_owner() && region_bytes > budget) {
+        // the owner would populate the whole canonical region: hold it to the same resident budget the
+        // packed plan passed above (an attacher reuses pages the owner already paid for and is exempt)
+        basalt::log::warn("basalt",
+                          "FileExpertSource: canonical shared complement %.2f GiB exceeds the resident budget %.2f GiB; "
+                          "falling back to the packed private complement",
+                          (double) region_bytes / 1073741824.0, (double) budget / 1073741824.0);
+        complement_shared_.close();
+        arena = nullptr;
+        host = nullptr;
+        register_arena = false;
+        attached_shared = false;
+        offsets = packed_offsets;
+        region_bytes = packed_bytes;
+        spare_at = packed_bytes;
+        shared_canonical = false;
     }
     if (bytes > 0 && arena == nullptr) {
         basalt::log::info("basalt", "FileExpertSource: allocating %.2f GiB %s cache complement",
@@ -501,6 +542,19 @@ bool FileExpertSource::plan_cache_complement(
     }
 
     const double alloc_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - pin_t0).count();
+    if (shared_canonical && !attached_shared) {
+        // the canonical owner queues every expert (see the read loop below): validate its whole read set
+        for (int64_t layer = 0; layer < n_layers_; ++layer)
+            for (int64_t expert = 0; expert < n_expert_; ++expert) {
+                const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+                const uint64_t blob_bytes = blob_bytes_at(layer, expert);
+                if (canonical[index] > region_bytes || blob_bytes > region_bytes - canonical[index]) {
+                    err = "FileExpertSource: canonical complement destination out of bounds while building the cache complement";
+                    release();
+                    return false;
+                }
+            }
+    }
     for (int64_t layer = 0; layer < n_layers_; ++layer)
         for (int64_t expert = 0; expert < n_expert_; ++expert) {
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
