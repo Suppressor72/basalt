@@ -118,6 +118,8 @@ EFFORT = {"none": None, "off": None, "minimal": "minimal", "disabled": None, "fa
           "low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max", "maximum": "max"}
 
 
+EFFORT_TIERS = ("max", "xhigh", "high", "medium", "low", "minimal")   # the tiers a client names, highest first
+
 def effort_kwargs(value) -> dict:
     """A client's reasoning effort as template kwargs; unknown values are a 400."""
     if value is None or value == "":
