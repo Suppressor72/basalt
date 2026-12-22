@@ -167,6 +167,12 @@ NVFP4 12.7 s for 10×~50k→1000) sit against capacity bounds of 19.0 s and 10.5
 (whole requests, no fractional split), not misweighting — the next integer split, 5,4,1, has a linear makespan of 23.2 s on
 MXFP8. Weights stay launch configuration; there is no serve-side default.
 
+Note (NVFP4 pack on the 4090): wide decode windows on Ada run the plain-load staging variant of the NVFP4 window
+kernels — correct and deterministic, but measured ~20% slower than tensor-copy staging would be on comparable
+hardware (solo decode 270 tok/s on the 4090 vs 745 tok/s on a 5090, of which ~2.2x is the card itself). If the
+NVFP4 pack goes into production here, consider a cp.async staging variant for sm_89 (the pattern the FP8 prefill
+kernels already use on Ada); MXFP8 production is unaffected.
+
 Clients use the same model alias for every request. The server sends each request to the least full replica (its
 outstanding requests over its slots, or over its pool weight when one is set; with equal denominators, the one with
 the fewest) when it has no affinity, and among replicas with room it prefers one that is reading no prompt: an engine
