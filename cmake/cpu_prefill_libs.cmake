@@ -236,16 +236,13 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME fp8_a8_gemm_test COMMAND fp8_a8_gemm_test)
   set_tests_properties(fp8_a8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
-# a decode window's products against FP8 and NVFP4 matrices (the NVFP4 codes convert with sm_120a instructions)
-add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/window_gemm_f8.cu)
+# a decode window's products against FP8 and NVFP4 matrices: the NVFP4 planning kernels (plain mma) build for every
+# architecture; its tensor-copied wide kernels instantiate only where the "a" instructions exist (window_gemm_nvfp4.cu)
+add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/window_gemm_f8.cu
+                               src/kernels/cuda/window_gemm_nvfp4.cu)
 set_target_properties(window_gemm PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCHS_A}")
 target_include_directories(window_gemm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(window_gemm PUBLIC core ${_gpu_runtime_target})
-# the NVFP4 window products (mbarrier/TMA sm_120 paths with no Ada form yet; the Ada-served models do not reference them)
-add_library(window_gemm_nvfp4_lib STATIC src/kernels/cuda/window_gemm_nvfp4.cu)
-set_target_properties(window_gemm_nvfp4_lib PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
-target_include_directories(window_gemm_nvfp4_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(window_gemm PUBLIC window_gemm_nvfp4_lib)
 # The dense W4A4 product has an Ada kernel (e4m3 mma on the codes, a scale group at a time), so it builds for every architecture; the MoE
 # experts' FP4 kernels are the Blackwell "a" target's alone (Flash-Next reads its prompt experts through MMQ on 8.9).
 add_library(prefill_fp4_dense STATIC src/prefill/fp4_dense.cu)
