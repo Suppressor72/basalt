@@ -21,38 +21,61 @@ const Kernel& nvfp4_swiglu() {
 
 // Each warp loads activations for two row tiles and uses the same weight fragments across up to
 // 32 columns. Wider windows use two warps per row tile. Each sum keeps its original K order.
-// The wide kernels stage through tensor copies, which only the "a" targets have: below them (Ada) the
-// factories hand back the planning kernel, whose residency the launch path reads; an NVFP4 pack does not
-// run wide windows there (the MXFP8 packs this build serves on Ada never select them).
+// The wide kernels stage through tensor copies, which only the "a" targets have; a dual-arch build
+// instantiates those only there (the guard below) and runs the same shapes through the plain-load
+// staging on Ada instead, chosen by the running card's major (factories are read at plan/launch time
+// on the device they describe).
 constexpr int RS_W = 128, MW_W = 2, RS_WG = 64;
+
+bool wgemm_tm_ok() {
+    static thread_local int cached_dev = -1;
+    static thread_local bool cached_ok = false;
+    int dev = 0, major = 0;
+    cudaGetDevice(&dev);
+    if (dev != cached_dev) {
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cached_dev = dev;
+        cached_ok = major >= 12;
+    }
+    return cached_ok;
+}
+
 const Kernel& nvfp4_wide(int nt) {
+    static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1>(),
+                        k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1>(),
+                        k4 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 1>(),
+                        k8 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 2>();
 #if !defined(__CUDA_ARCH__) || defined(__CUDA_ARCH_FEAT_SM120_ALL)
-    static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, true>(),
-                        k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, true>(),
-                        k4 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 1, true>(),
-                        k8 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 2, true>();
-    return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
-#else
-    (void) nt;
-    return nvfp4();
+    if (wgemm_tm_ok()) {
+        static const Kernel t1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, true>(),
+                            t2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, true>(),
+                            t4 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 1, true>(),
+                            t8 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 2, true>();
+        return nt > 4 ? t8 : nt > 2 ? t4 : nt > 1 ? t2 : t1;
+    }
 #endif
+    return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 
 // Above 8 columns the warp owns matching gate and up tiles. At 17..32 columns one pair per warp
 // keeps eight warps working on the 128-row line. The other paired widths use two pairs per warp.
 // Short windows through 8 columns split the line across two 64-row blocks.
 const Kernel& nvfp4_swiglu_wide(int nt) {
-#if !defined(__CUDA_ARCH__) || defined(__CUDA_ARCH_FEAT_SM120_ALL)
     constexpr int pair_tiles = 4, pair_stages = 2;
-    static const Kernel k1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W, 1, true>(),
-                        k2 = make_kernel<F, RS_W, 2, CH, pair_stages, 2, pair_tiles, 1, true>(),
-                        k4 = make_kernel<F, RS_W, 2, CH, pair_stages, 4, 2, 1, true>(),
-                        k8 = make_kernel<F, RS_W, 2, CH, pair_stages, 4, pair_tiles, 2, true>();
-    return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
-#else
-    (void) nt;
-    return nvfp4_swiglu();
+    static const Kernel k1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W, 1>(),
+                        k2 = make_kernel<F, RS_W, 2, CH, pair_stages, 2, pair_tiles, 1>(),
+                        k4 = make_kernel<F, RS_W, 2, CH, pair_stages, 4, 2, 1>(),
+                        k8 = make_kernel<F, RS_W, 2, CH, pair_stages, 4, pair_tiles, 2>();
+#if !defined(__CUDA_ARCH__) || defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    if (wgemm_tm_ok()) {
+        static const Kernel t1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W, 1, true>(),
+                            t2 = make_kernel<F, RS_W, 2, CH, pair_stages, 2, pair_tiles, 1, true>(),
+                            t4 = make_kernel<F, RS_W, 2, CH, pair_stages, 4, 2, 1, true>(),
+                            t8 = make_kernel<F, RS_W, 2, CH, pair_stages, 4, pair_tiles, 2, true>();
+        return nt > 4 ? t8 : nt > 2 ? t4 : nt > 1 ? t2 : t1;
+    }
 #endif
+    return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 
 }  // namespace basalt::kernels::wgemm::detail
