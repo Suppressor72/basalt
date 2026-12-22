@@ -132,7 +132,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | `gpu` | entry or engine | `"0"`, `"0,1"`, `"all"` | GPU 0 alone | Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md) |
 | `gpu-mode` | entry or engine | `"peer"`, `"split"`, `"pool"` (server only); `"tensor"` (Qwen4-35B-A3B and Mistral 5 Nano, two cards) | none | What the cards do together. Required when `gpu` names two or more cards, an error with one. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#modes) |
 | `gpu-share` | entry or engine | `"3,1"` | by the mode | Relative shares, one positive number per card in the order of `gpu`. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#shares) |
-| `peer-reserve-mib` | entry or engine | MiB, or a list | 600 | VRAM each peer card keeps free (a list gives one value per peer, in `gpu` order) after its experts and prompt buffers. Raise it when the start says the peer's buffers do not fit. [GPUs](gpus.md#two-16-gb-cards) |
+| `peer-reserve-mib` | entry or engine | MiB | 600 | VRAM the second card keeps free after its experts and prompt buffers. Raise it when the start says the peer's buffers do not fit. [GPUs](gpus.md#two-16-gb-cards) |
 
 ## Context and KV cache
 
@@ -159,8 +159,8 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | `mmap-experts` | entry or engine | switch | off | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Use a file mapping instead of the RAM copy. The first rounds after a restart run slower while pages fault in, so drop them from benchmarks. |
 | `shared-expert-arena` | entry or engine | file path | off | Qwen3.8-Flash-Next and Qwen4-35B-A3B. One shared file for the resident arena across processes (put it on `/dev/shm`). |
 | `expert-profile` | entry or engine | file | `data/profiles/<arch>-<layers>x<experts>.prof` | Which experts start in VRAM. |
-| `expert-profile-save` | entry or engine | file | off | Qwen4-35B-A3B and Flash-Next. Save the adaptive tier's learned placement on exit and between requests. The next start reads it. |
-| `expert-profile-save-every` | entry or engine | minutes | 10 (`0` = on exit only) | Minimum minutes between saves. A periodic save waits for the last active request to finish. Zero saves on exit only. |
+| `expert-profile-save` | entry or engine | file | off | Flash-Next only. Save the learned placement on exit and periodically; a start places from it. Needs the adaptive tier. |
+| `expert-profile-save-every` | entry or engine | minutes | 10 (`0` = on exit only) | Flash-Next only. Save period. |
 | `resident-cpu-experts` | entry or engine | switch | off (implied by `resident-experts`) | Qwen3.8-Flash-Next and Qwen4-35B-A3B. With `mmap-experts`: keep RAM-resident experts in ordinary RAM. |
 | `vram-elastic` | entry or engine | switch | off | Flash-Next only. Hold the expert cache in segments so `POST /v1/vram` can lend VRAM between requests ([queued while a request runs](../running.md#lending-vram-post-v1vram)). |
 | `vram-segment-mib` | entry or engine | MiB, at least 64 | 512 | Flash-Next only. Segment size for `vram-elastic`. |
@@ -192,7 +192,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `spec` | entry or engine | integer | 8 (MTP; 4 on Mistral 5 Nano), 8 with `--suffix-draft` or 6 with `--suffix-draft 0` (DeepSeek DSpark / Hy4 DFly2), 16 (Qwen3.8-27B, Muse Glimmer 1.5 30B; Inkling 2 Mini with `--suffix-draft`, 8 with `--suffix-draft 0`), 8 (ERNIE-5.5 DSpark), else 0 | Verify windows of at most N tokens (Qwen3.8-27B: up to 16). `0` or `1` turns it off. |
-| `drafter` | entry or engine | `dmtp`, `dflash2`, `mtp` | `dmtp` on one card or beside a peer when the pack has its section, else `dflash2` | A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it; `dmtp` does not run with a layer split. |
+| `drafter` | entry or engine | `dmtp`, `dflash2`, `mtp` | `dmtp` on one card or beside a peer when the pack has its section, else `dflash2` there; `mtp` with a layer split | A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it. `dmtp` and `dflash2` do not run with a layer split. |
 | `draft-vocab` | entry or engine | file or `none` | Inkling 2 Mini: the shipped `data/draft-vocab/inkling2-dflash2.txt`; Mistral 5 Nano: the shipped `data/draft-vocab/mistral5-mtp.txt`; Qwen4-35B-A3B: the pack's | The token list the drafter's head scores. Inkling 2 Mini and Mistral 5 Nano: a text list of ids (the DFlash 2 drafter's, the MTP block's), `none` scores the whole vocabulary. Qwen4-35B-A3B: int32 ids (the converter's `--draft-vocab` form, checked at start) in place of the pack's `mtp/draft_vocab`; a head that scores the whole vocabulary refuses it. [drafting](../models/qwen4-35b-a3b.md#drafting) |
 | `draft-experts` | entry or engine | DeepSeek: 32, 64, 96, 128, or 0; ERNIE-5.5-Flash: 0 to 128 | DeepSeek 32; ERNIE-5.5-Flash sized by the main card's free VRAM | DeepSeek and ERNIE-5.5-Flash. DeepSeek: experts each drafter stage keeps (`0` = all 128). ERNIE-5.5-Flash: hot drafter experts each stage caches on the main card (`0`: none; a larger value is 128; a negative one is the default). |
 | `suffix-draft` | entry or engine | tokens | 3 (`0` = the drafter only) | Every model but GLM. Prompt lookup: fill a window from an earlier repeat of at least N tokens. Its index takes host RAM by `max-context`: 64 MiB per slot at 262,144 tokens. |
@@ -240,9 +240,9 @@ free memory when measured and `batch_slots_kept_mib` the amount set aside in the
 | `prompt-cache-root` | entry or engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |
 | `turn-token` | entry or engine | token id | the pack's | The token that opens a chat turn; checkpoints go at the last one. |
 | `tail-role-token` | entry or engine | token id | -1 (off) | A short trailing turn that opens with this token keeps the checkpoint in front of it. |
-| `conversation-cache-mib` | entry or engine | MiB | 0 (off) | RAM budget for parked conversations, including the idle slots' own, held page-locked while they stay parked. |
+| `conversation-cache-mib` | entry or engine | MiB | 0 (off) | RAM budget for parked conversations, not counting the idle slots' own (below), held page-locked while they stay parked. |
 | `conversation-cache-prefault-mib` | entry or engine | MiB | 0 (off) | Optional background preparation of host buffers for Qwen4 conversation parking. The ready and in-flight buffers share the RAM cache budget when enabled. |
-| `conversation-cache-slots` | entry or engine | integer | 4 | Most ordinary parked conversations; idle slots have their own count limit within the same RAM budget. |
+| `conversation-cache-slots` | entry or engine | integer | 4 | Most parked conversations, not counting the idle slots' own. |
 | `conversation-cache-min-free-mib` | entry or engine | MiB | 2560 | Physical RAM kept free when parking. |
 | `conversation-cache-min-tokens` | entry or engine | tokens | 0 | Park only conversations of at least this many tokens. |
 | `conversation-idle-seconds` | entry or engine | seconds | 0 (never) | An idle conversation leaves VRAM once it has had no turn for this long: to RAM or the disk tier when one takes it, else it is dropped. Its cells go back to the KV pool and the expert cache. When a running request wants its room, an expired conversation no tier takes is dropped too, where without this setting it stays in VRAM. |
