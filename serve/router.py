@@ -131,7 +131,7 @@ class Router(RouterStatus):
     clock = staticmethod(time.time)                     # when a request arrived and how long it waited (tests set it)
 
     def __init__(self, services: list, cache_mib: int = 0, ram_floor_mib: int = 0, shared=None, registry=None, *, pools=None,
-                 max_loaded: int = 1, max_queue: int = 0, queue_timeout: float = 0):
+                 max_loaded: int = 1, max_queue: int = 0, queue_timeout: float = 0, pool_spread: bool = False):
         """`cache_mib` is the model cache's budget (0: off); `ram_floor_mib` the available RAM under which the least
         recently used parked model is ended. With a `registry` the services come later, one `add_service` each, while
         `shared` (the settings every model shares) is all the router has; without one the first service holds them.
@@ -144,6 +144,7 @@ class Router(RouterStatus):
         self.slept: list = []                           # the models externally parked; no automatic turns until wake
         self.services = list(services)
         self.pools = pools or {}
+        self.pool_spread = pool_spread
         self.engines = [r for s in self.services for r in self.replicas_for(s)]
         self.primary = {r: s for s, replicas in self.pools.items() for r in replicas}
         self.in_flight = collections.Counter()
