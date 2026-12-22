@@ -255,6 +255,8 @@ class Vision:
             self.proc = None
 
     def _start(self):
+        from serve.engine.process import frame_pipes  # keep the server dependencies out of config parsing
+
         args, log, env = self.spawn
         t0 = time.time()
         proc = lifeline.popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log or subprocess.DEVNULL,
