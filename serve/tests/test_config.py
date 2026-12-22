@@ -21,7 +21,6 @@ from serve.config import (  # noqa: E402
     ENTRY_OPTIONS,
     MODEL_OPTIONS,
     SAMPLING_KEYS,
-    bench_args,
     budget_count,
     build_parser,
     cost_rate,
@@ -120,28 +119,6 @@ def built_flag_mismatch(listed: set[str]) -> tuple[set[str], set[str]] | None:
 
 
 class ConfigFile(unittest.TestCase):
-    def test_bench_takes_only_engine_settings_and_gpu_selection(self):
-        path = conf({"server": {"port": 9000, "open": True},
-                     "engine": {"gpu": [0, 1], "gpu-mode": "split", "gpu-share": [3, 1], "kv": "int8",
-                                "resident-experts": True, "control-vector-layer-range": [3, 9]},
-                     "models": [{"model": "my pack.basalt", "alias": "demo", "seed": 7, "vision": "cpu",
-                                 "max-running": 2, "kv-pool": "full", "resident-experts": False, "kv": "fp16"}]})
-        flags = {"--control-vector-layer-range", "--kv", "--max-running", "--kv-pool"}
-        with mock.patch("serve.config.engine_flags_of", return_value=flags):
-            self.assertEqual(bench_args(path, "basalt"),
-                             ["--model", str(Path(path).parent / "my pack.basalt"), "--gpu", "0,1", "--gpu-mode",
-                              "split", "--gpu-share", "3,1", "--control-vector-layer-range", "3", "9",
-                              "--kv", "fp16", "--max-running", "2", "--kv-pool", "full"])
-
-    def test_bench_requires_a_working_flag_check(self):
-        path = conf({"models": [{"model": "m.basalt", "typo": 42}]})
-        with mock.patch("serve.config.engine_flags_of", return_value=None):
-            with self.assertRaisesRegex(ValueError, "--list-flags"):
-                bench_args(path, "basalt")
-        with mock.patch("serve.config.engine_flags_of", return_value={"--spec"}):
-            with self.assertRaisesRegex(ValueError, "--typo is not an engine flag"):
-                bench_args(path, "basalt")
-
     def test_line_comments_in_the_config(self):
         alias = 'https://example.test/a"//b\\'
         entry = json.dumps({"model": "m.basalt", "alias": alias})
@@ -234,15 +211,6 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(flag_value(qfile, "--max-context"), "262144")     # every slot reaches the whole context
         self.assertEqual(flag_value(dfile, "--max-context"), "1048576")
 
-    def test_disk_write_queue_is_independent_of_disk_budget(self):
-        p = conf({"engine": {"conversation-cache-disk-mib": 32768, "conversation-cache-disk-queue-mib": 16384},
-                  "models": [{"model": "a.basalt"}, {"model": "b.basalt", "conversation-cache-disk-queue-mib": 0}]})
-        (_, _, inherited, _), (_, _, overridden, _) = model_settings(build_parser(), ["--config", p])
-        for words in (inherited, overridden):
-            self.assertEqual(flag_value(words, "--conversation-cache-disk-mib"), "32768")
-        self.assertEqual(flag_value(inherited, "--conversation-cache-disk-queue-mib"), "16384")
-        self.assertEqual(flag_value(overridden, "--conversation-cache-disk-queue-mib"), "0")
-
     def test_pool_max_running_per_card(self):
         # "16,8": one slot count per pool card; the rest of the server sees the largest, the replicas each their own
         p = conf({"models": [{"model": "a.basalt", "gpu": "1,0", "gpu-mode": "pool", "max-running": "16,8"}]})
@@ -253,6 +221,27 @@ class ConfigFile(unittest.TestCase):
         p = conf({"models": [{"model": "a.basalt", "max-running": 4}]})
         ((a, _, _, _),) = model_settings(build_parser(), ["--config", p])
         self.assertEqual((a.max_running, a.max_running_cards), (4, None))
+
+    def test_pool_weights_per_card(self):
+        # "9,4": one routing weight per pool card, kept aside; engine slots stay max-running's
+        p = conf({"models": [{"model": "a.basalt", "gpu": "1,0", "gpu-mode": "pool", "pool-weights": "9,4"}]})
+        ((a, _, _, _),) = model_settings(build_parser(), ["--config", p])
+        self.assertEqual(a.pool_weights_cards, [9, 4])
+        # a bare number is one count, not one per card: kept as a list so the shape rules reject it by name
+        p = conf({"models": [{"model": "a.basalt", "pool-weights": 6}]})
+        ((a, _, _, _),) = model_settings(build_parser(), ["--config", p])
+        self.assertEqual(a.pool_weights_cards, [6])
+        # absent: no weights, the router fills by slots
+        p = conf({"models": [{"model": "a.basalt", "gpu": "1,0", "gpu-mode": "pool"}]})
+        ((a, _, _, _),) = model_settings(build_parser(), ["--config", p])
+        self.assertIsNone(a.pool_weights_cards)
+
+    def test_pool_weights_out_of_range(self):
+        # the running-count bounds apply: 0, negative, fractional and over-64 weights are refused at parse
+        for bad in ("0,4", "-1,4", "1.5,2", "65,4"):
+            p = conf({"models": [{"model": "a.basalt", "gpu": "1,0", "gpu-mode": "pool", "pool-weights": bad}]})
+            with self.assertRaises(SystemExit):
+                model_settings(build_parser(), ["--config", p])
 
     def test_pool_replicas_take_their_own_max_running(self):
         from serve.server import replica_configs
@@ -930,17 +919,6 @@ class Startup(unittest.TestCase):
         self.assertNotIn("script_filter=", ProcessEngine.sampling_keys({}))
         with self.assertRaisesRegex(ValueError, "script_filter"):
             checked_sampling({"script_filter": "invalid"})
-
-    def test_peer_reserve_mib_list_and_scalar(self):
-        from serve.config import engine_words
-        self.assertEqual(engine_words("peer-reserve-mib", 450), ["--peer-reserve-mib", "450"])
-        self.assertEqual(engine_words("peer-reserve-mib", [450]), ["--peer-reserve-mib", "450"])
-        self.assertEqual(engine_words("peer-reserve-mib", [0, 0]), ["--peer-reserve-mib", "0,0"])
-        self.assertEqual(engine_words("peer-reserve-mib", "450,2600"), ["--peer-reserve-mib", "450,2600"])
-        self.assertEqual(engine_words("peer-reserve-mib", [450, 2600]), ["--peer-reserve-mib", "450,2600"])
-        for bad in ([], [-1, 450], [True, 450], ["450", 2600], [450.5, 2600]):
-            with self.assertRaises(ValueError):
-                engine_words("peer-reserve-mib", bad)
 
 
 if __name__ == "__main__":

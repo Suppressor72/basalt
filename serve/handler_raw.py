@@ -31,8 +31,6 @@ class RawRoutes:
         if text is not None:
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("grammar: a GBNF string")
-            if gbnf_group_depth(text) > GBNF_MAX_GROUP_DEPTH:
-                raise ValueError(f"grammar: groups nested more than {GBNF_MAX_GROUP_DEPTH} deep")
             return {"kind": "gbnf", "bnf": text}
         if isinstance(schema, str):
             try:

@@ -20,7 +20,7 @@ from serve.service_core import (KEEPALIVE_S, KV_GROW_ERR, QUOTE_CONTINUE_MAX, RA
                                 pass_effective)
 from serve.service_load import ServiceLoad
 from serve.service_status import ServiceStatus
-from serve.service_prompt import ServicePrompt, continued_reply
+from serve.service_prompt import ServicePrompt
 from serve.service_raw import ServiceRaw
 from serve.service_sleep import ServiceSleep
 from serve.service_think import ServiceThink, ThinkWatch, phase_sampling
@@ -37,6 +37,8 @@ DEBUG = False            # --debug: one line per request plus the raw model text
 
 class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn, ServiceFinish, ServiceThink,
               ServiceSleep, ServiceCore):
+    pool_weight: int | None = None   # routing weight in pool mode (serve sets it per replica); slots when None
+
     def share_model_state(self, primary: Service) -> None:
         """Share request bookkeeping across replicas of one model."""
         self.pool_gpu = self.gpu_index
@@ -235,7 +237,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             more = {**more, "pin_session": True}
                         if takes_stamps:
                             more = {**more, "stamps": stamps}
-                        pass_sampling, phase_thinking = phase_sampling(sampling, thinking, may_think)
+                        in_thinking = parser.state == "reasoning" or (
+                            self.dialect.thinks_in_blocks and parser.state == "between" and thought == 0 and not answered)
+                        pass_sampling, phase_thinking = phase_sampling(sampling, thinking, in_thinking)
                         phase_stopped = False
                         if isinstance(ids, PromptText) and ids.clip and not isinstance(prompt, PromptText):
                             pass_sampling = {**(pass_sampling or {}), CLIP_KEY: True}

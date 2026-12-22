@@ -4,9 +4,13 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import os
 import re
+import sys
+import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -444,6 +448,79 @@ class PoolRouting(Base):
         for turn in turns:
             self.router.leave(turn)
 
+    def test_pool_weights_steer_the_share(self):
+        # pool weights steer routing without changing slots: equal slots, weights 4:2, six requests split 4/2
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch, replica.engine.batch = 4, 4
+        primary.pool_weight, replica.pool_weight = 4, 2
+        turns = []
+        for _ in range(6):
+            turn = self.router.join(primary, generation=True)
+            self.assertTrue(self.router.wait(turn, 5))
+            turns.append(turn)
+        landed = [t.replica for t in turns]
+        self.assertEqual((landed.count(primary), landed.count(replica)), (4, 2))
+        for turn in turns:
+            self.router.leave(turn)
+
+    def test_pool_weights_round_an_unsaturated_split(self):
+        # weights 3:2 with three grants: ideal 1.8/1.2 lands 2/1, not an exact-ratio split
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch, replica.engine.batch = 4, 4
+        primary.pool_weight, replica.pool_weight = 3, 2
+        turns = []
+        for _ in range(3):
+            turn = self.router.join(primary, generation=True)
+            self.assertTrue(self.router.wait(turn, 5))
+            turns.append(turn)
+        landed = [t.replica for t in turns]
+        self.assertEqual((landed.count(primary), landed.count(replica)), (2, 1))
+        for turn in turns:
+            self.router.leave(turn)
+
+    def test_full_replica_never_wins_over_a_free_one(self):
+        # weights alone would pick the full replica (2/6 < 1/1); the free-slot tier must win first
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch, replica.engine.batch = 2, 2
+        primary.pool_weight, replica.pool_weight = 6, 1
+        self.router.in_flight[primary] = 2   # full: 2 of 2 slots
+        self.router.in_flight[replica] = 1   # free: 1 of 2 slots, ratio 1/1 by weight
+        turn = self.router.join(primary, generation=True)
+        self.assertTrue(self.router.wait(turn, 5))
+        self.assertIs(turn.replica, replica)
+        self.router.leave(turn)
+
+    def test_weight_tie_goes_to_the_heavier_replica(self):
+        # both idle: the first grant takes the larger weight, whichever replica in the pool carries it
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch, replica.engine.batch = 4, 4
+        primary.pool_weight, replica.pool_weight = 1, 4
+        turn = self.router.join(primary, generation=True)
+        self.assertTrue(self.router.wait(turn, 5))
+        self.assertIs(turn.replica, replica)
+        self.router.leave(turn)
+
+    def test_overflow_queue_follows_slots_not_weights(self):
+        # every replica full: queued requests balance by slots, not by weight, so a 64:1 weight cannot strand the
+        # queue on one card while the other's slot sits idle
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch, replica.engine.batch = 1, 1
+        primary.pool_weight, replica.pool_weight = 64, 1
+        turns = []
+        for _ in range(65):
+            turn = self.router.join(primary, generation=True)
+            self.assertTrue(self.router.wait(turn, 5))
+            turns.append(turn)
+        landed = [t.replica for t in turns]
+        self.assertEqual((landed.count(primary), landed.count(replica)), (33, 32))
+        for turn in turns:
+            self.router.leave(turn)
+
     def test_partial_load_is_released_and_retried(self):
         self.engines["A replica"].fail = "replica failed"
         status, body = self.chat("A")
@@ -455,6 +532,72 @@ class PoolRouting(Base):
         self.wait_until(lambda: not self.router.busy[self.svcs["A"]])    # the reply is out before the request leaves
         self.assertEqual(self.post("/v1/unload", {"model": "A"})[0], 200)
         self.assertFalse(any(self.engines[name].alive() for name in ("A", "A replica")))
+
+    def test_parallel_pool_load_overlaps_and_rolls_back(self):
+        class FakeReplica:
+            def __init__(self, name, barrier, fail=False):
+                self.model_name, self.barrier, self.fail = name, barrier, fail
+                self.before_load, self.loading, self.swapped_out = None, True, 0
+
+            def load(self):
+                self.barrier.wait(timeout=10)   # serial loads would break the barrier and fail here
+                if self.fail:
+                    raise RuntimeError(f"{self.model_name} failed")
+
+            def swap_out(self):
+                self.swapped_out += 1
+
+        ok = [FakeReplica("a", threading.Barrier(2)), FakeReplica("b", threading.Barrier(2))]
+        ok[0].barrier = ok[1].barrier = threading.Barrier(2)
+        self.router._load_replicas_parallel(ok)
+        self.assertEqual([r.swapped_out for r in ok], [0, 0])
+        self.assertFalse(any(r.loading for r in ok))
+
+        bad = [FakeReplica("a", threading.Barrier(2)), FakeReplica("b", threading.Barrier(2), fail=True)]
+        bad[0].barrier = bad[1].barrier = threading.Barrier(2)
+        with self.assertRaisesRegex(RuntimeError, "b failed"):
+            self.router._load_replicas_parallel(bad)
+        self.assertEqual([r.swapped_out for r in bad], [1, 1])   # every entered replica is rolled back
+
+    def test_parallel_loads_admission(self):
+        if sys.stderr.isatty() or not sys.platform.startswith("linux"):
+            self.skipTest("parallel admission is the non-terminal Linux path")
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        with tempfile.NamedTemporaryFile(delete=False) as fh:
+            fh.write(b"x" * 1024)
+            path = fh.name
+        self.addCleanup(os.unlink, path)
+        new = types.SimpleNamespace(model=path)
+        with mock.patch("serve.router.available_ram_mib", return_value=10 ** 9), \
+                mock.patch("serve.router._cgroup_remaining_mib", return_value=None):
+            self.assertTrue(self.router._parallel_loads_admitted(new, [primary, replica]))
+            replica.before_load = "echo hook"
+            try:
+                self.assertFalse(self.router._parallel_loads_admitted(new, [primary, replica]))
+            finally:
+                replica.before_load = None
+        with mock.patch("serve.router.available_ram_mib", return_value=0):
+            self.assertFalse(self.router._parallel_loads_admitted(new, [primary, replica]))
+        # a finite cgroup cap binds even when the host reports plenty
+        with mock.patch("serve.router.available_ram_mib", return_value=10 ** 9), \
+                mock.patch("serve.router._cgroup_remaining_mib", return_value=0):
+            self.assertFalse(self.router._parallel_loads_admitted(new, [primary, replica]))
+        # pool replicas share the pack file, RAM table and RAM expert complement,
+        # so admission counts the pack once plus a private allowance per extra
+        # replica (here a sixth of the pack, floored at 1 GiB), not a private
+        # copy per replica: 6 GiB pack x2 replicas needs 7 GiB, not 12 GiB
+        with tempfile.NamedTemporaryFile(delete=False) as fh:
+            sparse = fh.name
+        self.addCleanup(os.unlink, sparse)
+        os.truncate(sparse, 6 << 30)
+        shared_new = types.SimpleNamespace(model=sparse)
+        with mock.patch("serve.router.available_ram_mib", return_value=7168), \
+                mock.patch("serve.router._cgroup_remaining_mib", return_value=None):
+            self.assertTrue(self.router._parallel_loads_admitted(shared_new, [primary, replica]))
+        with mock.patch("serve.router.available_ram_mib", return_value=7167), \
+                mock.patch("serve.router._cgroup_remaining_mib", return_value=None):
+            self.assertFalse(self.router._parallel_loads_admitted(shared_new, [primary, replica]))
 
 
 class Routing(Base):

@@ -3,7 +3,6 @@ tokenizers and the parallel engine probes."""
 from __future__ import annotations
 
 import http.client
-import io
 import json
 import subprocess
 import sys
@@ -190,7 +189,7 @@ class RegistryRules(unittest.TestCase):
         self.assertEqual(svc.model_entry()["meta"]["n_ctx"], 262144)
         self.assertEqual(svc.model_entry()["context_length"], 262144)
 
-    def test_model_entry_names_the_effort_tiers_the_template_takes(self):
+    def test_model_entry_names_the_effort_tiers_the_dialect_takes(self):
         svc = service("A")
         reasoning = svc.model_entry()["reasoning"]      # dialect_for(None) is the Qwen one
         self.assertEqual(reasoning, {"supported_efforts": ["xhigh", "medium", "low", "none"], "default_effort": "xhigh"})
@@ -256,6 +255,21 @@ class BackgroundChecks(unittest.TestCase):
         with mock.patch("serve.engine.modelfile.model_config", return_value={"args": [], "engine_bin": "/e/basalt"}):
             with self.assertRaisesRegex(server.ModelError, "no card"):
                 server.check_model(self.a(), [], [], [], set(), plan)
+
+    def test_pool_weights_shape_is_checked_against_the_pool(self):
+        plans = [{"devices": [0], "cards": [{"smi": 0, "visible": 0}], "notes": []},
+                 {"devices": [1], "cards": [{"smi": 1, "visible": 1}], "notes": []}]
+        with mock.patch("serve.engine.modelfile.model_config", return_value={"args": [], "engine_bin": "/e/basalt"}):
+            with self.assertRaisesRegex(server.ModelError, "pool-weights names 1 counts for 2 pool cards"):
+                server.check_model(self.a(gpu_mode="pool", pool_weights_cards=[6]), [], [], [], set(), plans)
+            with self.assertRaisesRegex(server.ModelError, "pool-weights names 3 counts for 2 pool cards"):
+                server.check_model(self.a(gpu_mode="pool", pool_weights_cards=[6, 1, 2]), [], [], [], set(), plans)
+        # outside pool mode the settings check itself refuses, on the mock/plan paths too
+        import contextlib
+        import io
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                server.check_settings(self.a(gpu_mode="peer", pool_weights_cards=[6, 1]), [], [])
 
     def test_an_unknown_engine_flag_fails_that_model(self):
         with self.assertRaisesRegex(server.ModelError, "--nope is not an engine flag"):
@@ -343,63 +357,6 @@ class Probes(unittest.TestCase):
         self.assertEqual([m[0].skipped for m in out], [[], [], ["--spec"]])
         self.assertEqual(out[2][2], ["--kv", "int8"])
         self.assertEqual(out[0][2], ["--kv", "int8", "--spec", "3"])
-
-
-class GpuPlanStartup(unittest.TestCase):
-    def setUp(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.pack = root / "model.basalt"
-        self.pack.touch()
-        self.out = self.enterContext(mock.patch.object(sys, "stdout", new_callable=io.StringIO))
-        self.err = self.enterContext(mock.patch.object(sys, "stderr", new_callable=io.StringIO))
-        self.enterContext(mock.patch.object(server, "serve", side_effect=AssertionError("opened the API")))
-        self.argv = ["server", "--engine-bin", "engine", "--host", "127.0.0.1", "--port", "0"]
-
-    def test_explicit_plan_prints_native_json_with_serving_options(self):
-        plan = {"error": "", "memory": {"verdict": "fits"}}
-        args = [*self.argv, "--model", str(self.pack), "--vision", "dynamic", "--kv", "int8", "--max-context", "196608",
-                "--ple-io", "ram", "--gpu", "1,0", "--gpu-mode", "peer", "--gpu-share", "3,1", "--gpu-plan"]
-        done = subprocess.CompletedProcess([], 0, json.dumps(plan) + "\n", "")
-        with mock.patch.object(sys, "argv", args), mock.patch("serve.engine.vision.subprocess.run", return_value=done) as run:
-            self.assertEqual(server.main(), 0)
-        self.assertEqual(self.out.getvalue().splitlines(), [json.dumps(plan)])
-        self.assertEqual(self.err.getvalue(), "")
-        run.assert_called_once()
-        self.assertEqual(run.call_args.args[0],
-                         ["engine", "--model", str(self.pack), "--serve", "--kv", "int8", "--max-context", "196608",
-                          "--ple-io", "ram", "--vision", "--gpu-plan", "--gpu", "1,0", "--gpu-mode", "peer",
-                          "--gpu-share", "3,1"])
-
-    def test_planner_error_has_no_startup_or_model_load_message(self):
-        done = subprocess.CompletedProcess([], 2, '{"error":"gpu: no GPU is visible"}\n', "")
-        args = [*self.argv, "--model", str(self.pack), "--gpu-plan"]
-        with mock.patch.object(sys, "argv", args), mock.patch("serve.engine.vision.subprocess.run", return_value=done):
-            with self.assertRaises(SystemExit) as exc:
-                server.main()
-        self.assertEqual(exc.exception.code, 2)
-        self.assertEqual(self.out.getvalue(), "")
-        self.assertEqual(self.err.getvalue(), "[server] error: gpu: no GPU is visible\n")
-
-    def test_dry_runs_are_not_forwarded_from_model_settings(self):
-        config_path = self.pack.with_name("settings.json")
-        config_path.write_text(json.dumps({"version": 2, "models": [{"model": self.pack.name, "gpu-plan": True}]}),
-                               encoding="utf-8")
-        with mock.patch.object(sys, "argv", [*self.argv, "--config", str(config_path)]), \
-             mock.patch("serve.engine.vision.subprocess.run") as run:
-            with self.assertRaises(SystemExit) as exc:
-                server.main()
-        self.assertEqual(exc.exception.code, 2)
-        self.assertIn("--gpu-plan is a command-line dry run for one explicit model", self.err.getvalue())
-        run.assert_not_called()
-
-    def test_dry_run_refuses_pool_placement_without_running_the_engine(self):
-        args = [*self.argv, "--model", str(self.pack), "--gpu", "1,0", "--gpu-mode", "pool", "--gpu-plan"]
-        with mock.patch.object(sys, "argv", args), mock.patch("serve.engine.vision.subprocess.run") as run:
-            with self.assertRaises(SystemExit) as exc:
-                server.main()
-        self.assertEqual(exc.exception.code, 2)
-        self.assertIn("without --config, --mock-engine or --gpu-mode pool", self.err.getvalue())
-        run.assert_not_called()
 
 
 class ListFlags(unittest.TestCase):

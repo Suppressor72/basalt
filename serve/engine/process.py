@@ -6,8 +6,7 @@ Protocol (one line each):
     <target> (`cuda<N>`) can still take beyond what the load's `basalt load: kv` lines backed there, and the tokens its
     sessions hold together then (the ceiling of the start's `kv` line).
   * solo: `GEN <max_new> [k=v ...] <ids>` (GENI with embeddings) -> `T <id>`, `PP <read> <total> ...`,
-    `RESUME <n> [<prompt> <max_new>]`, then `DONE ...` (its last fields: the run's decode windows, then its net
-    prompt-read ms); `STOP` ends it early. With `logprobs=K` each `T` line follows its
+    `RESUME <n> [<prompt> <max_new>]`, then `DONE ...` (its last field: the run's decode windows); `STOP` ends it early. With `logprobs=K` each `T` line follows its
     `P <id> <lp> [<id>:<lp> ...]` line (the pick's log probability and the K likeliest tokens). `ERR ...` is a failure; a prompt that does not fit the
     context is `ERR <context_overflow|context_no_room> prompt=N [max_new=N] context=N [slot=N]: <message>`, one the KV
     pool cannot back with nothing running that could give room back `ERR context_kv_room prompt=N: <message>` (the
@@ -329,7 +328,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.asleep = False              # its GPU state suspended by the driver (sleep/wake)
         self.parked = None               # the VRAM that state held on each card ({gpu: MiB}) from NVML at the sleep; None: unknown
         self.restore_s = 0.0             # the driver's part of the last wake
-        self.max_context = flag_int(args, "--max-context") or 0   # the engine's own at READY
+        self.max_context = int(flag_value(args, "--max-context") or 0)   # the engine's own at READY
         self.configured_ctx = self.max_context          # configured --max-context, kept across start() before first READY
         self.can_stop = False            # READY <ctx> stop
         self.last = {}
@@ -715,11 +714,6 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             self.last.update(offloaded=int(f[15]))
         if len(f) >= 17:                                  # decode windows of this run
             self.last.update(windows=int(f[16]))
-        if len(f) >= 18:                                  # the run's net prompt read: RESUME to the read's end
-            read_ms, read_n = float(f[17]), self.last["prompt_read"]
-            self.last.update(read_ms=read_ms, read_n=read_n)
-            prior_ms, prior_n = self.net_read or (0.0, 0)
-            self.net_read = prior_ms + read_ms, prior_n + read_n
         if REQUEST_LINES:
             self._echo_request()
 
@@ -859,15 +853,6 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                 if self.proc is not None and not self.alive():
                     self._reaped = self.proc             # its returncode survives the close
                     self.close()
-
-    def get_slot_drafts(self) -> dict:
-        """A thread-safe flat snapshot of the slot drafts ({slot: (accepted, offered, time)}) for telemetry readers.
-        Under `_slot_drafts_lock` when this instance has one; instances built via `__new__` copy unlocked."""
-        lock = getattr(self, "_slot_drafts_lock", None)
-        if lock is not None:
-            with lock:
-                return dict(self.slot_drafts)
-        return dict(self.slot_drafts)
 
     def close(self):
         """End the engine: QUIT, then terminate, then kill, 20 s each; EngineStuck if it still runs."""

@@ -516,9 +516,10 @@ class EngineControl:
         beside the slots' windows sends no progress line."""
         stopped = False
         proc, lines = getattr(self, "proc", None), self.lines
-        clock = ProgressDeadline(self.silence_s, prompt_len)
-        pump = ProgressPump(lines, clock, lambda: getattr(self, "batch_progress", 0.0))
-        beat = time.monotonic()
+        silence = float(self.silence_s or 0)
+        allow = silence + min(prompt_len, PP_CHUNK_MAX) / PP_FLOOR_TOK_S if silence else 0.0
+        heard = beat = time.monotonic()
+        read_to = 0
         lp = None                                        # the P line of the next T line (logprobs)
         detach_cancel = _attach_wake(cancel, lines)
         detach_stop = _attach_wake(stop_soon, lines)
@@ -531,11 +532,14 @@ class EngineControl:
                     self._send("STOP")
                     stopped = True
                 try:
-                    line = pump.next()
-                except DeadlinePassed:
-                    self._ctl_erred = True
-                    raise self._batch_timeout(proc, "the engine stopped answering a batch admission or solo run")
-                if line is _NO_LINE:                 # no line within the wait: heartbeat/idle only
+                    # polls the cancel event every 0.5 s when cancel is a plain Event; WakeEvent wakes at once
+                    last = max(heard, getattr(self, "batch_progress", 0.0))
+                    wait = 0.5 if not allow else max(0.0, min(0.5, last + allow - time.monotonic()))
+                    line = lines.get(timeout=wait)
+                except queue.Empty:
+                    if allow and time.monotonic() >= max(heard, getattr(self, "batch_progress", 0.0)) + allow:
+                        self._ctl_erred = True
+                        raise self._batch_timeout(proc, "the engine stopped answering a batch admission or solo run")
                     if cancel.is_set() and not stopped:
                         self._send("STOP")
                         stopped = True
@@ -547,15 +551,14 @@ class EngineControl:
                     continue
                 if line is _WAKE:
                     continue
-                beat = time.monotonic()
-                pump.note_line()
+                heard = beat = time.monotonic()
                 if line is None:
                     raise self._died()
                 if line.startswith("P "):
                     lp = logprob_line(line.split()[1:])
                     continue
                 if line.startswith("T "):
-                    clock.token()
+                    allow = silence
                     on_token(logprob_token(int(line[2:]), lp))
                     lp = None
                     if not stopped and (cancel.is_set() or (stop_when is not None and stop_when())):
@@ -588,7 +591,7 @@ class EngineControl:
                     self._note_resume(line)
                     f = line.split()
                     if len(f) > 1 and f[1].isdigit():
-                        clock.resume(f[1])
+                        read_to = int(f[1])
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     self._last_done = line

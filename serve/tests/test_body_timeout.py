@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from serve import handler, handler_body
+from serve import handler
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
@@ -25,12 +25,11 @@ REQ = json.dumps({"model": "basalt", "messages": [{"role": "user", "content": "h
 
 
 class BodyTimeout(unittest.TestCase):
-    def start(self, body_s: float, api_key: str = ""):
+    def start(self, body_s: float):
         """A server whose connection deadline is `body_s` seconds (the handler reads the constant when it is built)."""
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, "hello there", max_context=4096), tok,
                       ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
-        svc.api_key = api_key
         with mock.patch.object(handler, "HTTP_BODY_S", body_s):
             return serve(svc, port=0)
 

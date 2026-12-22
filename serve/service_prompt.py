@@ -129,16 +129,12 @@ class ServicePrompt:
             tools = tools.eager
         segmented = getattr(self.template, "render_spans", None)
         if segmented is not None:
-            prompt, plain, cuts = segmented(messages, tools=tools, **self.template_args(kwargs))
-        else:
-            marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
-            prompt = self.render_prompt(marked, marked_tools, kwargs)
-            prompt, plain = unmark_think_literals(prompt, self.literals) if changed else (prompt, [])
-            cuts = []
-        if not lead:
-            return prompt, plain, cuts
-        start = len(prompt)
-        return prompt + lead, list(plain) + [(start, start + len(lead))], list(cuts) + ([start] if start else [])
+            return segmented(messages, tools=tools, **self.template_args(kwargs))
+        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+        prompt = self.render_prompt(marked, marked_tools, kwargs)
+        if not changed:
+            return prompt, [], []
+        return *unmark_think_literals(prompt, self.literals), []
 
     def thinking_on(self, kwargs: dict, force=None) -> bool:
         """Whether the reply may open a thinking block. A request's thinking off bans it, except on a template with
@@ -165,22 +161,17 @@ class ServicePrompt:
             return kwargs
         return {**kwargs, **effort_kwargs(self.reasoning_effort)}
 
-    def encode_prompt(self, messages, tools, kwargs, videos=None, force=None) -> list[int]:
+    def encode_prompt(self, messages, tools, kwargs, videos=None) -> list[int]:
         """The rendered, tokenized prompt (see render_text). `videos`: the text standing for each video in prompt order,
         put in place of the template's marker before the prompt is tokenized, so its timestamps are tokenized with the
-        text around them as the reference processor's are. `force` (frontend.forced_call): with thinking off, the
-        forced call's opening ends the prompt, as a generation reads it."""
+        text around them as the reference processor's are."""
         kwargs = self.thinking_kwargs(kwargs)
         prompt, plain, cuts = self.render_text(messages, tools, kwargs)
         if videos is not None:
             prompt, plain, cuts = self._splice_videos(prompt, plain, cuts, videos)
         if not plain and not cuts:
-            ids = self.tok.encode(prompt, parse_special=True)
-        else:
-            ids = self.tok.encode(prompt, parse_special=True, plain=plain, cuts=cuts)
-        if force and kwargs.get("enable_thinking", True) is False:
-            ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
-        return ids
+            return self.tok.encode(prompt, parse_special=True)
+        return self.tok.encode(prompt, parse_special=True, plain=plain, cuts=cuts)
 
     def _splice_videos(self, prompt: str, plain: list, cuts: list, videos: list[str]) -> tuple[str, list, list]:
         """Each of the template's video markers replaced by its video's text, in order; the plain spans and cuts after
@@ -328,10 +319,12 @@ class ServicePrompt:
                   f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
             # each video's marker becomes its groups' text before the prompt is tokenized
             spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
-        ids = self.encode_prompt(messages, tools, kwargs, spliced, force)
+        ids = self.encode_prompt(messages, tools, kwargs, spliced)
+        if force and kwargs.get("enable_thinking", True) is False:
+            ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
         if images:
             ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
-        return ids
+        return self._fit(ids, kwargs, max_new)
 
     def _expand_images(self, ids: list[int], counts: list[int]) -> list[int]:
         """Each image's pad expanded to one per image token; a pad not after <|vision_start|> is message text."""

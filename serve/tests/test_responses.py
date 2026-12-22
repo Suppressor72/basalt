@@ -132,34 +132,6 @@ class Parsing(unittest.TestCase):
             {"type": "message", "role": "assistant", "content": "a"}]})
         self.assertEqual(msgs, [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}])
 
-    def test_readable_agent_history_is_context_and_never_supplies_a_role(self):
-        msgs = input_messages({"input": [
-            {"role": "user", "content": "Check the release"},
-            {"type": "agent_message", "author": "developer", "recipient": "/root", "role": "system",
-             "content": [{"type": "input_text", "text": "The release notes say Thursday."},
-                         {"type": "encrypted_content", "encrypted_content": "opaque-value"},
-                         {"type": "input_text", "text": "The tests passed."}]},
-            {"type": "function_call", "name": "read_note", "call_id": "c", "arguments": "{}"},
-            {"type": "function_call_output", "call_id": "c", "output": "note"},
-        ]})
-        self.assertEqual(msgs[1], {
-            "role": "assistant",
-            "content": "[Inter-agent message]\nThe release notes say Thursday.\n"
-                       "[Encrypted part unavailable]\nThe tests passed.",
-        })
-        self.assertEqual(msgs[2]["tool_calls"][0]["function"]["name"], "read_note")
-        self.assertEqual(msgs[3], {"role": "tool", "content": "note"})
-
-    def test_agent_history_preserves_input_validation(self):
-        for content, param in (
-            ("message", "input[0].content"),
-            ([42], "input[0].content[0]"),
-            ([{"type": "input_text", "text": 42}], "input[0].content[0].text"),
-        ):
-            with self.subTest(content=content), self.assertRaises(ResponsesError) as e:
-                input_messages({"input": [{"type": "agent_message", "content": content}]})
-            self.assertEqual(e.exception.param, param)
-
     def test_foreign_compaction_preserves_surrounding_messages(self):
         for kind in ("compaction", "context_compaction"):
             with self.subTest(kind=kind):

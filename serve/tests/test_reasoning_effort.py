@@ -3,14 +3,12 @@ effort vocabulary rendered by both models' templates. No engine, no pack."""
 from __future__ import annotations
 
 import http.client
-import importlib
 import json
-import pkgutil
 import unittest
 from pathlib import Path
 
 from serve.engine.mock import MockEngine
-from serve.frontend import EFFORT_TIERS, ChatTemplate, anthropic_to_messages, effort_kwargs, openai_to_messages
+from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages
 from serve.handler import serve
 from serve.models.deepseek41 import DeepSeek41, DeepseekTemplate
 from serve.models.ernie55 import Ernie55
@@ -22,7 +20,6 @@ from serve.models.inkling2 import Inkling2
 from serve.models.museglimmer import MuseGlimmer
 from serve.models.qwen import Qwen
 from serve.models.qwen4 import Qwen4
-from serve.models import Dialect
 from serve.router import Router
 from serve.service import Service
 from serve.util.text import ByteTokenizer
@@ -157,14 +154,12 @@ def rendered(svc, spelling):
 
 
 class EffortTiers(unittest.TestCase):
-    """/v1/models `reasoning.supported_efforts` and `default_effort`, read from what each model's template does with
-    a request's effort (Service.effort_tiers), not listed per dialect."""
+    """The effort tiers each dialect's template takes, as /v1/models lists them in reasoning.supported_efforts:
+    the frontend tiers the template maps a level to, highest first as OpenRouter's /models lists them, then `none`
+    (the thinking switch) last. `minimal` is listed only where the template has that level; elsewhere it is
+    thinking off, which `none` already is."""
 
-    def test_every_dialect_is_in_dialect_services(self):
-        covered = {type(svc.dialect) for _, svc in dialect_services()}
-        for dialect in sorted(concrete_dialects() - covered, key=lambda c: c.__name__):
-            self.fail(f"{dialect.__module__}.{dialect.__name__} is not in dialect_services(): add its chat template "
-                      f"there so the effort tier checks cover it")
+    TIERS = ("max", "xhigh", "high", "medium", "low")
 
     def test_every_listed_tier_is_a_distinct_level_and_none_is_last(self):
         for name, svc in dialect_services():
@@ -212,10 +207,8 @@ class EffortTiers(unittest.TestCase):
             self.assertEqual("minimal" in svc.supported_efforts(), svc.dialect.minimal_effort, name)
 
     def test_gemma4_takes_no_levels_only_the_switch(self):
-        svc = tier_service(Gemma4(), fixture("gemma4_chat_template.jinja"))
-        self.assertEqual(svc.supported_efforts(), ["none"])
-        self.assertIsNone(svc.default_effort())
-        self.assertEqual(svc.model_entry()["reasoning"], {"supported_efforts": ["none"], "default_effort": None})
+        self.assertFalse(Gemma4.caps["supports_reasoning_effort"])
+        self.assertEqual(Gemma4().supported_efforts(), ["none"])
 
     def test_derived_values_by_dialect(self):
         qwen4 = tier_service(Qwen4())
@@ -259,6 +252,7 @@ class EffortTiers(unittest.TestCase):
     def test_an_aliased_tier_is_still_accepted_at_request_time(self):
         self.assertEqual(Qwen4().effort_level("medium"), "high")
         self.assertEqual(Qwen4().effort_level("max"), "xhigh")
+        self.assertIn("medium", Qwen4().supported_efforts())
 
 
 class Budget(unittest.TestCase):

@@ -71,18 +71,15 @@ class ChatRoutes:
                     self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
                 self.wfile.flush()
             self.wfile.write(b"data: [DONE]\n\n")
-            self.wfile.flush()
         except OSError:
             cancel.set()                                 # client left: stop the engine
             chunks.close()
         except EngineDied as e:                          # mid-stream
             err = {"error": {"type": "server_error", "message": self._died(e)}}
-            self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
-            self.wfile.flush()
+            self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
         except ValueError as e:                          # engine ERR after the stream started: no 400 now
             err = {"error": {"type": "server_error", "message": str(e)}}
-            self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
-            self.wfile.flush()
+            self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
 
     def _responses(self, req):
         """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
@@ -306,8 +303,7 @@ class ChatRoutes:
             events.close()
         except EngineDied as e:                          # mid-stream: an Anthropic error event
             err = {"type": "error", "error": {"type": "api_error", "message": self._died(e)}}
-            self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
-            self.wfile.flush()
+            self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
         except ValueError as e:                          # engine ERR after the stream started
             message = e.anthropic_text() if isinstance(e, ContextOverflow) else str(e)
             err = {"type": "error", "error": {"type": "api_error", "message": message}}

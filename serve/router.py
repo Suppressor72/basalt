@@ -32,6 +32,7 @@ import json
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from serve.engine.errors import (EngineDied, EngineStartError, EngineStuck, GpuBusy, ModelUnavailable, QueueFull,
                                  QueueTimeout, ServerPaused, ServerStarting)
@@ -57,6 +58,32 @@ GUARD_BEAT_S = 2.0          # how often the RAM floor is checked while models ar
 POOL_SESSION_LIMIT = 1024
 POOL_PREFIX_LIMIT = 16
 POOL_PREFIX_CHARS = 4096
+
+
+def _cgroup_remaining_mib() -> int | None:
+    """MiB left under this process's cgroup v2 memory cap, or None when uncapped or unreadable.
+
+    Host MemAvailable alone over-admits inside a capped container (the native budget honors the cap);
+    parallel admission takes the minimum of the two. The cap is read at this process's own cgroup path
+    from /proc/self/cgroup, so a capped service sees its own remaining headroom, not the host's."""
+    try:
+        rel = ""
+        with open("/proc/self/cgroup", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.strip().split(":", 2)
+                if len(parts) == 3 and parts[0] == "0":
+                    rel = parts[2].lstrip("/")
+                    break
+        base = "/sys/fs/cgroup" + (f"/{rel}" if rel else "")
+        with open(f"{base}/memory.max", encoding="utf-8") as fh:
+            limit = fh.read().strip()
+        if limit == "max":
+            return None
+        with open(f"{base}/memory.current", encoding="utf-8") as fh:
+            current = int(fh.read().strip())
+        return max(0, (int(limit) - current) // 1048576)
+    except (OSError, ValueError):
+        return None
 
 
 def prefix_length(prompt: str, previous: str) -> int:
@@ -103,7 +130,7 @@ class Router(RouterStatus):
     clock = staticmethod(time.time)                     # when a request arrived and how long it waited (tests set it)
 
     def __init__(self, services: list, cache_mib: int = 0, ram_floor_mib: int = 0, shared=None, registry=None, *, pools=None,
-                 max_loaded: int = 1, max_queue: int = 0, queue_timeout: float = 0, pool_spread: bool = False):
+                 max_loaded: int = 1, max_queue: int = 0, queue_timeout: float = 0):
         """`cache_mib` is the model cache's budget (0: off); `ram_floor_mib` the available RAM under which the least
         recently used parked model is ended. With a `registry` the services come later, one `add_service` each, while
         `shared` (the settings every model shares) is all the router has; without one the first service holds them.
@@ -116,7 +143,6 @@ class Router(RouterStatus):
         self.slept: list = []                           # the models externally parked; no automatic turns until wake
         self.services = list(services)
         self.pools = pools or {}
-        self.pool_spread = pool_spread
         self.engines = [r for s in self.services for r in self.replicas_for(s)]
         self.primary = {r: s for s, replicas in self.pools.items() for r in replicas}
         self.in_flight = collections.Counter()
@@ -864,6 +890,57 @@ class Router(RouterStatus):
                     self._fail_batch(head, load_failure(head.model, failure))
                 self.swap = None
                 self.cv.notify_all()
+
+    def _parallel_loads_admitted(self, new, replicas) -> bool:
+        """Whether this cold pool load may start its replicas at once: Linux, no terminal narrator, no
+        before_load hooks, and effective available memory (host MemAvailable, capped by this process's
+        cgroup remaining headroom) covering the shared pack plus a private allowance per extra
+        replica. Pool replicas share the pack file's pages, the RAM table and the RAM expert
+        complement, so the pack counts once; each further replica adds only its private host
+        footprint (staging, host buffers and process), estimated below. Anything else
+        keeps the serial loop below, whose per-replica RAM estimates stay accurate because each
+        predecessor has already taken its share."""
+        if len(replicas) < 2 or not sys.platform.startswith("linux") or sys.stderr.isatty():
+            return False
+        if any(getattr(replica, "before_load", None) for replica in replicas):
+            return False
+        # a Service's model is its alias, not the file: the path lives on the engine (or the caller)
+        each = None
+        for path in (getattr(getattr(replicas[0], "engine", None), "model_path", None),
+                     getattr(new, "model_path", None), new.model):
+            if path and os.path.exists(path):
+                each = os.path.getsize(path)
+                break
+        if each is None:
+            return False
+        avail = available_ram_mib()
+        capped = _cgroup_remaining_mib()
+        if capped is not None:
+            avail = capped if avail is None else min(avail, capped)
+        private_each = max(each // 6, 1 << 30)
+        needed = each + private_each * (len(replicas) - 1)
+        return avail is not None and avail * 1048576 >= needed
+
+    def _load_replicas_parallel(self, replicas) -> None:
+        """Load every replica at once. All attempts settle before any rollback; on failure every entered
+        replica is ended here and the first error is re-raised (the caller then has nothing to clean)."""
+        errors = []
+        with ThreadPoolExecutor(max_workers=len(replicas), thread_name_prefix="pool-load") as pool:
+            futures = {pool.submit(replica.load): replica for replica in replicas}
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except Exception as e:  # noqa: BLE001 - settled and rolled back below, first error re-raised
+                    errors.append(e)
+                finally:
+                    futures[future].loading = False
+        if errors:
+            for replica in replicas:
+                try:
+                    replica.swap_out()
+                except Exception as cleanup:  # noqa: BLE001 - rollback is best-effort per replica
+                    print(f"[server] warning: ending {replica.model_name} replica failed ({cleanup})", flush=True)
+            raise errors[0]
 
     def _swap(self, old, new, waiting: int, more=()) -> Exception | None:
         """End `old` and `more` (park them, with a cache), start `new` (wake it, when parked); the failure, or None."""

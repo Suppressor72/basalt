@@ -9,7 +9,7 @@ from serve.api.logprobs import parse_line as logprob_line, token as logprob_toke
 from serve.engine.errors import EngineDied, EngineError
 from serve.engine.media_file import MEDIA_NEEDED, MediaFile
 from serve.prompt import PromptText
-from serve.engine.process_control import ProgressDeadline, _WAKE, _attach_wake
+from serve.engine.process_control import PP_CHUNK_MAX, PP_FLOOR_TOK_S, PP_SLACK, _WAKE, _attach_wake
 from serve.engine.process_lines import request_err
 
 
@@ -115,8 +115,11 @@ class EngineSolo:
         if stamps is not None:                            # the engine reads the prompt from here on
             stamps.setdefault("admitted", time.time())
         done = False
-        clock = ProgressDeadline(self.silence_s, len(ids))
-        beat = time.monotonic()
+        # silence allowance: silence_s plus the first chunk's read time; each PP line resets it to its chunk's time
+        silence = float(self.silence_s or 0)
+        allow = silence + min(len(ids), PP_CHUNK_MAX) / PP_FLOOR_TOK_S if silence > 0 else 0.0
+        heard, read_to = time.monotonic(), 0
+        beat = heard
         soft_sent = False
         lp = None                                         # the P line of the next T line (logprobs)
         detach_cancel = _attach_wake(cancel, lines)
@@ -139,8 +142,8 @@ class EngineSolo:
                 if cancel.is_set():
                     return
                 wait = 10.0
-                if clock.allow > 0:
-                    wait = min(wait, clock.deadline() - time.monotonic())
+                if allow > 0:
+                    wait = min(wait, allow - (time.monotonic() - heard))
                     if wait <= 0:
                         done = True                       # nothing is listening: no STOP, no drain
                         raise self._silent(f"the engine said nothing for "
@@ -151,7 +154,7 @@ class EngineSolo:
                 except queue.Empty:
                     if cancel.is_set():
                         return
-                    if clock.expired(time.monotonic()):
+                    if allow > 0 and time.monotonic() - heard >= allow:
                         continue                          # enforce the expired deadline before another heartbeat
                     if time.monotonic() - beat >= 10.0:
                         beat = time.monotonic()
@@ -162,12 +165,13 @@ class EngineSolo:
                 if line is None:
                     done = True
                     raise self._died()
-                beat = time.monotonic()                   # transport liveness for the heartbeat
+                heard = time.monotonic()                  # any line counts as output
+                beat = heard
                 if line.startswith("P "):
                     lp = logprob_line(line.split()[1:])
                     continue
                 if line.startswith("T "):
-                    clock.token()
+                    allow = silence
                     if cancel.is_set():
                         return
                     yield logprob_token(int(line[2:]), lp)
@@ -183,22 +187,22 @@ class EngineSolo:
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                         self._note_read(f)
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
-                        clock.pp(f[1], self.prefill_tok_s_mean or 0.0)
+                        rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
+                        read_to = int(f[1])
+                        if silence > 0 and rate > 0 and chunk > 0:   # the next chunk, as long as this one
+                            allow = max(silence, PP_SLACK * chunk / rate)
                     if cancel.is_set():
                         return
                     yield None                            # PP lines reset the 10 s wait, so heartbeat here
                 elif line.startswith("PL "):              # live progress inside a chunk: only the display moves
                     self._note_live(line)
-                    f = line.split()
-                    if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
-                        clock.live(f[1], f[2])
                     if cancel.is_set():
                         return
                     yield None
                 elif line.startswith("RESUME "):          # reused tokens: the first chunk starts after them
                     self._note_resume(line)
                     try:
-                        clock.resume(int(line.split()[1]))
+                        read_to = int(line.split()[1])
                     except (IndexError, ValueError):
                         pass
                 elif line.startswith("DONE"):
@@ -222,10 +226,9 @@ class EngineSolo:
                         pass
                 # never wait untimed: this holds the request FIFO. With STOP the whole drain gets the current
                 # allowance; without it the engine runs to max_new, so each line only has to come in time.
-                drain_allow = clock.allow
                 heard = time.monotonic()
                 while True:
-                    left = drain_allow - (time.monotonic() - heard) if drain_allow > 0 else None
+                    left = allow - (time.monotonic() - heard) if allow > 0 else None
                     try:
                         if left is not None and left <= 0:
                             raise queue.Empty
