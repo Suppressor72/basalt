@@ -204,7 +204,7 @@ class ServiceCore:
                "architecture": {"input_modalities": ["text", "image"] + (["video"] if self.video_on() else [])
                                 if self.vision is not None else ["text"],
                                 "output_modalities": ["text"]},
-               "reasoning": {"supported_efforts": self.dialect.supported_efforts()}}
+               "reasoning": self.reasoning_entry()}
         if self.kv_formats:
             row["kv"] = dict(self.kv_formats)
         if self.card:
