@@ -213,6 +213,16 @@ __device__ __forceinline__ void rec_sync() {
     else __syncthreads();
 }
 
+// Below sm_90 (a peer-tier build for an older card) the cluster machinery does not exist: only the SPLIT
+// instantiation is compiled there, where `cluster` is always null, so its type degenerates to void*.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+#define DM_REC_NO_CLUSTERS 1
+using DmRecClusterPtr = void*;
+#else
+#define DM_REC_NO_CLUSTERS 0
+using DmRecClusterPtr = cg::cluster_group*;
+#endif
+
 // One block of a head's cluster.  `head` = the launch's value head (head_map), `rank` = its column group.  SPLIT: no cluster and no z; the
 // head's raw output goes to a.o for dec_gdn_rec_norm.  GIN (with SPLIT): the gates come computed, alpha of token t at
 // gin_a[t * h_v + gh] and beta at gin_b[t * h_v + gh] (dec_gdn_gates).
@@ -918,11 +928,14 @@ static void by_width(int n_embd, int max_t, L launch) {
     else by_rows<K, 10>(max_t, launch);
 }
 template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
+#if !DM_REC_NO_CLUSTERS
 template<int MAXT, int NJ> struct PairK { static constexpr auto f = rec_pair_kernel<MAXT, NJ, false>; };
 template<int MAXT, int NJ> struct PairTreeK { static constexpr auto f = rec_pair_kernel<MAXT, NJ, true>; };
+#endif
 template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
 
+#if !DM_REC_NO_CLUSTERS
 // At two resident blocks per SM, pairing fits the 48 heads in one wave on
 // 48..95 SMs. Above that the ordinary grid already fits. Preserve the
 // one-head block numbering for callers collecting per-block timestamps.
@@ -936,6 +949,7 @@ static bool pair_heads() {
     }
     return sms >= 48 && sms < 96;
 }
+#endif  // !DM_REC_NO_CLUSTERS
 
 template<int NJ>
 static void launch_tree32(const DecRecArgs& a, int n_tok, dim3 grid, dim3 block, cudaStream_t s) {
@@ -969,10 +983,12 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
         if (a.n_embd == 2048) launch_tree32<8>(a, n_tok, grid, block, s);
         else if (a.n_embd == 2560) launch_tree32<10>(a, n_tok, grid, block, s);
         else launch_tree32<20>(a, n_tok, grid, block, s);
+#if !DM_REC_NO_CLUSTERS
     } else if (a.n_embd == 5120 && mapped_heads(a) == 48 && !a.stamps && pair_heads()) {
         const auto launch = [&](auto k) { launch_pdl(k, dim3(grid.x / 2), dim3(2 * S), 0, s, a, n_tok); };
         if (a.tree_parent) by_rows<PairTreeK, 20>(n_tok, launch);
         else by_rows<PairK, 20>(n_tok, launch);
+#endif
     } else {
         by_width<RecK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
     }

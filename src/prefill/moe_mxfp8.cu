@@ -107,6 +107,7 @@ __device__ __forceinline__ void mma_f16(float (&c)[4], unsigned a0, unsigned a1,
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
 // a UE8M0 byte's power of two (0xFF, NaN in the format, reads as 0 as the block-scaled mma's weights take it)
 __device__ __forceinline__ float ue8m0_f(unsigned u) {
     u &= 255u;
@@ -125,6 +126,7 @@ __device__ __forceinline__ void mma_mxfp8_ada(float* c, const unsigned* a, unsig
     c[2] = fmaf(p[2], sa1 * sb0, c[2]);
     c[3] = fmaf(p[3], sa1 * sb1, c[3]);
 }
+#endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
 

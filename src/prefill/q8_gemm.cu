@@ -604,11 +604,13 @@ constexpr int ada_smem_bytes() {
     return ST * BT * BK + ST * BR * BK + ST * 4 * BT * (int) sizeof(float) + ST * 4 * BR * (int) sizeof(__half);
 }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 900
 __device__ __forceinline__ void cp16z(void* dst, const void* src, bool ok) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(su(dst)), "l"(src), "r"(ok ? 16 : 0) : "memory");
 }
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
+#endif  // !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 900
 
 template <int BT, int BR, int WT, int WR, int MIN_BLOCKS>
 __global__ __launch_bounds__(WT * WR * 32, MIN_BLOCKS) void gemm_ada_kernel(const __grid_constant__ ArgsAda p) {

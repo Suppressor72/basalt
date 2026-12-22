@@ -25,6 +25,7 @@ struct VerifyHits {
     const uint64_t* slot_off = nullptr;   // host per-slot offsets when slots differ in size (null: slot * blob)
     int64_t n_slots = 0;   // how many (for the device copy)
     int64_t blob = 0;
+    bool fixed = false;   ///< --diag-fixed-experts: no missed expert goes over the bus (the CPU pool computes them all)
 };
 
 /// --profile: the GPU's idle time between a verify window and the draft round after it, and back (from globaltimer

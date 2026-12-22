@@ -345,7 +345,7 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
             if (p.pairs < kAdaDeepPairs) gate_up_ada<AdaSmallMx<kHidden>, xt::kMxfp8>(e, p, xh, h, s);
             else gate_up_ada<AdaDeepMx<kHidden>, xt::kMxfp8>(e, p, xh, h, s);
         } else {
-            launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
+            launch_rows_f16(x, rows, xh, s);
             if (p.pairs < kAdaDeepPairs) gate_up_ada<AdaSmall<kHidden>, xt::kNvfp4>(e, p, xh, h, s);
             else gate_up_ada<AdaDeep<kHidden>, xt::kNvfp4>(e, p, xh, h, s);
         }
@@ -365,14 +365,13 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         if (p.pairs < kCompactGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
         else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMidCompact>(e, p, xh, h, s);
         else gate_up_one<GateUpCompact>(e, p, xh, h, s);
-    } else if (p.pairs <= kSmallGateUp) {>>>>>>> e0d0ed036 (port: chain moe_tile Ada branches as else-if over the NVFP4 tail)
+    } else if (p.pairs <= kSmallGateUp) {
         gate_up_one<GateUpSmall>(e, p, x, h, s);
     } else {
         launch_rows_f16(x, rows, xh, s);
         if (p.pairs <= kBulkGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
         else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMid>(e, p, xh, h, s);
         else gate_up_one<GateUp>(e, p, xh, h, s);
-    }
     }
     check("moe gate_up_tile");
 }
@@ -408,10 +407,9 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
     } else if (p.pairs <= kSmallDown) {
         down_one<kFf, DownBulk64>(e, p, h, y, s);
     } else if (p.pairs <= kMidDown) {
-        down_one<kFf, DownBulk128>(e, p, h, y, s);>>>>>>> e0d0ed036 (port: chain moe_tile Ada branches as else-if over the NVFP4 tail)
+        down_one<kFf, DownBulk128>(e, p, h, y, s);
     } else {
         down_one<kFf, DownBulk64T16>(e, p, h, y, s);
-    }
     }
     check("moe down_tile");
 }

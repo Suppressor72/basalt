@@ -759,6 +759,7 @@ private:
     void stage_commit(int n_keep);
     bool commit_in_window() const;   // the last window wrote its own commit (a one-row window, every GDN layer in place)
     int fin_blocks_ = 0;
+    bool solo_stage_ = false;              ///< solo windows take the staged share too (--exp solo_stage=1)
     int mid_max_t_ = 4;
     bool gdn_in_place_ = true;   // a one-row window's mid chain writes the GDN state in place (--exp gdn_in_place=0: the commit replays it)
     bool mid_rec_flags_ = false;   // --exp mid_rec_flags=1: the mid chain's rec heads wait on per-tile flags
@@ -770,6 +771,10 @@ private:
     cudaStream_t lz_s_ = nullptr;
     cudaEvent_t lz_fork_ = nullptr, lz_join_ = nullptr;
     bool lz_pending_ = false;                       ///< a commit whose lazy layers no window has applied yet
+    // Without lz_s_ (below compute capability 9.0): the same read-ahead alone on l2a_s_, forked after each layer's MoE
+    // grid, beside its combine, and joined at the window's end.
+    cudaStream_t l2a_s_ = nullptr;
+    cudaEvent_t l2a_fork_ = nullptr, l2a_join_ = nullptr;
     bool finisher_on() const;                        ///< solo windows start with the finisher
     bool lazy_on() const;                            ///< the GDN layers after the first are committed lazily
     /// A commit takes its GDN layers in the form of the graphs that ran its window (lazy_on follows tail_on), and the next
@@ -803,6 +808,7 @@ private:
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch
+    uint8_t* mid_yq_ = nullptr;                               // the sm_89 mid chain's output q8_1 (apart from xq_)
     float *qkv_L_ = nullptr, *h_L_ = nullptr, *gate_L_ = nullptr, *beta_L_ = nullptr;   // per GDN layer
     float *z_ = nullptr, *y_ = nullptr;
     float* gab_ = nullptr;                                    // a batch window's GDN gates: alpha [T][HV], then beta

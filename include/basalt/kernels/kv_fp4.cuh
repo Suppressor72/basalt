@@ -57,8 +57,19 @@ __device__ __forceinline__ uint32_t kv4_group_code(float v, float s) {
 }
 
 // Eight values from four code bytes (value 2i in byte i's low nibble) and their group's scale byte, as fp16: each code
-// times its E4M3 scale is exact in fp16 (no rounding).
+// times its E4M3 scale is exact in fp16 (no rounding).  Below sm_100 there is no e2m1 conversion instruction, so the
+// scalar route (code x scale in fp32, one rounding to fp16) runs there instead.
 __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_byte) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+    const float s = kv4_e4m3_value(scale_byte) * 16384.0f;
+    __half2 h[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const uint32_t b = (codes >> (8 * e)) & 0xffu;
+        h[e] = __floats2half2_rn(kv4_e2m1_value14(b & 15u) * s, kv4_e2m1_value14(b >> 4) * s);
+    }
+    return *reinterpret_cast<uint4*>(h);
+#else
     const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_byte, __NV_E4M3).x;
     const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
     uint4 out;
@@ -78,6 +89,7 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_byte
         : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
         : "r"(codes), "r"(sc2));
     return out;
+#endif
 }
 
 // The normalized Hadamard transform of a block's 256 values, one per thread, through shared memory `xs` (256 floats).

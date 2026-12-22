@@ -421,11 +421,13 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
 // epilogue, with every warp loading the stages itself by cp.async, double- or triple-buffered by commit groups and
 // barriers (zero-filled past the tokens and the segment's rows, where the tensor maps fill zeros). The int32 sums are
 // exact, so every output has gemm_kernel's bits. The matrices' pointers ride in the descriptors' first words.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 900
 __device__ __forceinline__ void cp16z(void* dst, const void* src, bool ok) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(su(dst)), "l"(src), "r"(ok ? 16 : 0) : "memory");
 }
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
+#endif  // !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 900
 
 template <class C>
 __global__ void __launch_bounds__(C::NT - 32, 1) gemm_ada_kernel(const __grid_constant__ Args p) {

@@ -468,7 +468,7 @@ void native_q8_planes_mmvq(const void* planes, const void* x_q8_1, float* y, int
     const Q8Planes w{codes, reinterpret_cast<const half*>(codes + std::size_t(n_out) * n_in), nullptr};
     const int row0 = 0;
     const Q81Block* xs = static_cast<const Q81Block*>(x_q8_1);
-    if (q8p_ada_on()) launch_q8p_ada({codes, scales, nullptr}, xs, y, n_in, n_out, ncols, static_cast<cudaStream_t>(stream), softcap);
+    if (q8p_ada_on()) launch_q8p_ada(w, xs, y, n_in, n_out, ncols, static_cast<cudaStream_t>(stream), softcap);
     else launch_q8p_chain(&w, &row0, &n_out, &xs, &y, 1, n_in, ncols, static_cast<cudaStream_t>(stream), softcap);
     launch_check();
 }
@@ -489,7 +489,7 @@ void native_q8_planes_mmvq_segments(const void* planes, int total_rows, const Q8
         if (seg.n_out[i] <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
         xs[i] = static_cast<const Q81Block*>(seg.x[i]);
     }
-    if (q8p_ada_on()) launch_q8p_ada_segments(w, seg, n_in, ncols, static_cast<cudaStream_t>(stream));
+    if (q8p_ada_on()) launch_q8p_ada_segments(w1, seg, n_in, ncols, static_cast<cudaStream_t>(stream));
     else launch_q8p_chain(w, seg.row0, seg.n_out, xs, seg.y, seg.n, n_in, ncols, static_cast<cudaStream_t>(stream), 0.0f);
     launch_check();
 }
