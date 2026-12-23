@@ -1,7 +1,3 @@
-# Hot-path sync/alloc ratchet (fork-local; see tools/check_hotpath.py).
-# Format: <path>\t<pattern>\t<count>. Counts are grandfathered from
-# origin/main as of 2026-12-22: the gate fails only when a count grows.
-# Raise a count only with the kernel change that needs it, in the same commit.
 src/core/peer_experts_run.cpp	alloc	9
 src/core/peer_experts_run.cpp	stream-sync	2
 src/kernels/cuda/bf16_gemv.cu	device-sync	1
@@ -28,7 +24,7 @@ src/models/qwen4exp/decode/dmtp.cpp	stream-sync	4
 src/models/qwen4exp/decode/kv_arena.cpp	device-sync	2
 src/models/qwen4exp/decode/layer.cpp	alloc	4
 src/models/qwen4exp/decode/layer.cpp	device-sync	1
-src/models/qwen4exp/decode/layer_run.cpp	alloc	2
+src/models/qwen4exp/decode/layer_run.cpp	alloc	1
 src/models/qwen4exp/decode/layer_run.cpp	device-sync	1
 src/models/qwen4exp/decode/mtp/conditional.cpp	stream-sync	1
 src/models/qwen4exp/decode/mtp/draft.cpp	stream-sync	4
@@ -50,7 +46,7 @@ src/models/qwen4exp/decode/native_head.cpp	alloc	19
 src/models/qwen4exp/decode/native_head.cpp	device-sync	3
 src/models/qwen4exp/decode/session_graphs.cpp	alloc	3
 src/models/qwen4exp/decode/session_graphs.cpp	stream-sync	3
-src/models/qwen4exp/decode/session_loop.cpp	alloc	2
+src/models/qwen4exp/decode/session_loop.cpp	alloc	1
 src/models/qwen4exp/decode/session_loop.cpp	stream-sync	4
 src/models/qwen4exp/decode/verify/batch_capture.cpp	device-sync	2
 src/models/qwen4exp/decode/verify/batch_capture.cpp	stream-sync	1
@@ -58,6 +54,7 @@ src/models/qwen4exp/decode/verify/batch_execution.cpp	stream-sync	8
 src/models/qwen4exp/decode/verify/batch_sessions.cpp	alloc	1
 src/models/qwen4exp/decode/verify/capture.cpp	stream-sync	1
 src/models/qwen4exp/decode/verify/commit.cpp	stream-sync	7
+src/models/qwen4exp/decode/verify/common.hpp	alloc	1	# pre-existing site grandfathered in place
 src/models/qwen4exp/decode/verify/cpu_warm.cpp	alloc	4
 src/models/qwen4exp/decode/verify/execution.cpp	alloc	1
 src/models/qwen4exp/decode/verify/execution.cpp	stream-sync	2
@@ -81,11 +78,15 @@ src/models/qwen4exp/kernels/dense_w8a8.cu	alloc	1
 src/models/qwen4exp/kernels/gdn.cu	device-sync	4
 src/models/qwen4exp/kernels/gr.cu	device-sync	3
 src/models/qwen4exp/kernels/hc_fp8_mix.cu	alloc	1
+src/models/qwen4exp/kernels/hc_fused_ada.cu	alloc	3	# first-use device allocs in dev_info()
 src/models/qwen4exp/kernels/hc_fused_hc8.cuh	alloc	3
 src/models/qwen4exp/kernels/hc_fused_hc8.cuh	device-sync	1
 src/models/qwen4exp/kernels/hc_fused_wide_hc8.cuh	alloc	4
+src/models/qwen4exp/kernels/hc_read_ada.cu	alloc	3	# hc_read_ada_init()
 src/models/qwen4exp/kernels/mid_chain.cu	alloc	2
 src/models/qwen4exp/kernels/mid_chain.cu	device-sync	1
+src/models/qwen4exp/kernels/mid_chain_ada.cu	alloc	1	# mid_ada_init()
+src/models/qwen4exp/kernels/mid_chain_ada.cu	device-sync	1	# mid_ada_init() occupancy probe drain
 src/models/qwen4exp/kernels/ple_dev.cu	alloc	2
 src/models/qwen4exp/kernels/qsa.cu	alloc	1
 src/models/qwen4exp/kernels/qsa.cu	device-sync	1
@@ -103,12 +104,18 @@ src/models/qwen4exp/prefill/gemm.cu	device-sync	1
 src/models/qwen4exp/prefill/gemm.cu	stream-sync	1
 src/models/qwen4exp/prefill/handoff.cpp	stream-sync	2
 src/models/qwen4exp/prefill/layout.cpp	stream-sync	3
+src/models/qwen4exp/prefill/layout.hpp	alloc	1	# pre-existing site grandfathered in place
 src/models/qwen4exp/prefill/lifecycle.cpp	alloc	7
 src/models/qwen4exp/prefill/lifecycle.cpp	stream-sync	4
+src/models/qwen4exp/prefill/peer.hpp	alloc	1	# pre-existing site grandfathered in place
+src/models/qwen4exp/prefill/peer.hpp	stream-sync	1	# pre-existing site grandfathered in place
 src/models/qwen4exp/prefill/qsa.cpp	alloc	2
 src/models/qwen4exp/prefill/qsa.cpp	stream-sync	1
 src/models/qwen4exp/prefill/routing.cpp	stream-sync	1
 src/models/qwen4exp/prefill/run.cpp	stream-sync	3
+src/models/qwen4exp/prefill/run.hpp	stream-sync	1	# pre-existing site grandfathered in place
+src/models/qwen4exp/prefill/staging.hpp	alloc	1	# pre-existing site grandfathered in place
+src/models/qwen4exp/prefill/state.hpp	stream-sync	1	# pre-existing site grandfathered in place
 src/models/qwen4exp/prefill/statistics.cpp	alloc	1
 src/models/qwen4exp/prefill/statistics.cpp	stream-sync	2
 src/models/qwen4exp/prefill/stream.cpp	alloc	1
@@ -117,7 +124,3 @@ src/prefill/mmq/mmq_host.cu	alloc	2
 src/prefill/moe_mmq.cu	alloc	2
 src/prefill/peer_share.cpp	alloc	9
 src/prefill/peer_share.cpp	stream-sync	7
-src/models/qwen4exp/kernels/hc_fused_ada.cu	alloc	3	# first-use device allocs in dev_info()
-src/models/qwen4exp/kernels/hc_read_ada.cu	alloc	3	# hc_read_ada_init()
-src/models/qwen4exp/kernels/mid_chain_ada.cu	alloc	1	# mid_ada_init()
-src/models/qwen4exp/kernels/mid_chain_ada.cu	device-sync	1	# mid_ada_init() occupancy probe drain

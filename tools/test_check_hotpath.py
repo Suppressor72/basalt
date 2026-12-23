@@ -22,7 +22,30 @@ def make_tree(root):
         "void h() { cudaDeviceSynchronize(); }\n", encoding="utf-8")
 
 
+class ScrubTest(unittest.TestCase):
+    def test_comments_and_literals_are_not_calls(self):
+        text = ("// cudaDeviceSynchronize();\n"
+                "/* cudaMalloc(x); */\n"
+                "const char *s = \"cudaStreamSynchronize(s)\";\n"
+                "void f() { cudaDeviceSynchronize(); } // trailing cudaFree(p);\n"
+                "char c = '(';\n")
+        self.assertEqual(ch.scrub(text).count("cudaDeviceSynchronize("), 1)
+        self.assertNotIn("cudaMalloc(", ch.scrub(text))
+        self.assertNotIn("cudaStreamSynchronize(", ch.scrub(text))
+        self.assertNotIn("cudaFree(", ch.scrub(text))
+
+
 class ScanTest(unittest.TestCase):
+    def test_execution_header_is_scanned(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            make_tree(root)
+            (root / "src/models/qwen4exp/prefill").mkdir(parents=True, exist_ok=True)
+            (root / "src/models/qwen4exp/prefill/run.hpp").write_text(
+                "inline void drain(cudaStream_t s) { cudaStreamSynchronize(s); }\n", encoding="utf-8")
+            counts = ch.count_violations(root)
+            self.assertEqual(counts[("src/models/qwen4exp/prefill/run.hpp", "stream-sync")], 1)
+
     def test_counts_and_cold_exclusion(self):
         with tempfile.TemporaryDirectory() as d:
             root = pathlib.Path(d)
