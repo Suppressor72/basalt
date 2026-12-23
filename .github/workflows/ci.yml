@@ -96,6 +96,10 @@ jobs:
       # data/flags.toml declares every flag; a file written from it that was edited by hand or is older than it fails here
       - name: Flag table
         run: python tools/flags/gen.py --check
+      # fork-local ratchet (strip with the hotpath commit before an upstream PR): sync/alloc sites in
+      # execution paths may not grow past tools/hotpath.allow without a reasoned allowlist bump
+      - name: Hot-path sync/alloc sites within allowlist
+        run: python tools/check_hotpath.py
 
   # the Python and web tests (about five minutes), beside the builds
   tests:

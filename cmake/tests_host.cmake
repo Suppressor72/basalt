@@ -105,6 +105,8 @@ if(Python3_Interpreter_FOUND)
     ENVIRONMENT "BASALT_BIN=$<TARGET_FILE:basalt>;BASALT_BENCH_BIN=$<TARGET_FILE:basalt-bench>")
   basalt_cpu_test(NAME spill_check_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_check_spills.py)
+  basalt_cpu_test(NAME hotpath_check_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_check_hotpath.py)
 endif()
 
 # the engine as a child process: an error line in a healthy start does not fail it, an exit before READY does (CPU only)
