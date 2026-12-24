@@ -68,6 +68,10 @@ ExpertTier::~ExpertTier() {
         if (l < ram_pins_.size()) core::unpin_ram(ram_[l], ram_pins_[l]);
     }
     ram_allocations_.clear();
+    if (shared_held_) {   // after the unpins above: the registrations name the shared mapping
+        shared_ram_.close();
+        shared_held_ = false;
+    }
     platform::free_aligned(act_);
     if (held_ev_) {
         cudaEventSynchronize(held_ev_);
@@ -334,7 +338,6 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         if (s_.diag_tier_ram >= 0) slots = std::min(s_.diag_tier_ram, n_expert_);
         return slots;
     };
-    int ram_slots = ram_in();
     // what the machine can give the tier whatever else runs: its RAM (or the container's) less the engine's own buffers.
     // The home-versus-copies choice reads this alone, so the cache state at start never moves it.
     const uint64_t phys = platform::total_physical_memory();
@@ -356,7 +359,45 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                         : unified ? 0
                         : ram_given ? -1
                         : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
+    // Shared canonical RAM region (pool replicas): probed only once the placement is known complete
+    // copies-only (the tentative plan above with forced full RAM), so a replica never publishes a
+    // rendezvous it then rejects itself. Probe before the real placement commits so an attacher reuses
+    // the owner's region instead of shrinking its cover to the RAM the owner already pinned. Any probe
+    // refusal leaves the private planning below unchanged.
+    if (!unified) {
+        const core::policy::Homes tentative =
+            core::policy::plan_homes(n_expert_, main_homes, peer_slots, n_expert_, ram_cap);
+        if (tentative.main == 0 && tentative.peer == 0 && tentative.file == 0 && tentative.ram == n_expert_) {
+            // Room against the machine's total RAM *and* against what is free right now: a replacement owner
+            // after the first owner died must not mint a second region the box cannot hold (survivors keep the
+            // first), so generations stay bounded by current availability, not by nameplate capacity. This is an
+            // estimate from the snapshot at admission time - concurrent allocations can invalidate it before
+            // population completes, so the bound holds in the ordinary case, not as a guarantee under pressure. Both
+            // sides go through ram_tier_room (H2): the current side deducts the engine's own planned bytes
+            // and the pinned haircut exactly as private planning does, instead of comparing against raw
+            // usable RAM. Admission itself is enforced pre-open inside shared_try_open.
+            const uint64_t shared_room = std::min(core::ram_tier_room(hm.capacity(platform::total_physical_memory()),
+                                                                      ram_reserve, true, host_bytes_ + plan_extra),
+                                                  core::ram_tier_room(usable, host_bytes_ + plan_extra, true));
+            shared_try_open(shared_room);
+        }
+    }
+    int ram_slots = ram_in();
+    if (shared_held_) ram_slots = n_expert_;
     homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
+    if (shared_held_ && !(homes_.main == 0 && homes_.peer == 0 && homes_.file == 0 && homes_.ram == n_expert_)) {
+        // Sharing needs the complete copies-only placement; anything else (device homes, file spill) would
+        // write back into RAM places. Close the region and re-plan privately with the locally budgeted
+        // slots, so the fallback never inherits the forced full-RAM coverage above.
+        basalt::log::warn(s_.area.c_str(),
+                          "shared RAM expert tier: placement is not complete copies-only (main %d, peer %d, RAM %d, file %d), using a private tier",
+                          homes_.main, homes_.peer, homes_.ram, homes_.file);
+        shared_ram_.close();
+        shared_held_ = false;
+        shared_owner_ = false;
+        ram_slots = ram_in();
+        homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
+    }
     if (homes_.file > 0) {   // experts stay in the file: the ring of its reads takes RAM before the tier is sized
         if (s_.host.set_ring && !s_.host.set_ring(s_.ring_pieces, err)) return false;
         usable = read_usable();
@@ -437,11 +478,19 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
     }
     const bool use_compact_est = any_per_expert && homes_.ram > 0 && homes_.file == 0;
+    // Shared canonical backing is charged once, by its owner only: the region already holds every expert,
+    // and an attacher allocates no expert payload (charging it the private tier would misstate planned RAM).
     uint64_t est_ram_bytes =
-        use_compact_est ? ((homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : compact_ram_total)
-                        : (uint64_t) (homes_.ram + 1) * one_each_ram;
+        shared_held_ ? (shared_owner_ ? core::ram_padded(shared_region_bytes_) : 0)
+        : use_compact_est ? ((homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : compact_ram_total)
+                          : (uint64_t) (homes_.ram + 1) * one_each_ram;
+    // Pin tracking is charged on what this process registers, not on the payload estimate (H2): an attacher
+    // allocates no payload (est 0) but registers the whole region for its card, and the driver keeps tracking
+    // pages beside every registered byte (~1.28 GiB at a 46.22 GiB region). The owner registers the region it
+    // owns, so its charge is unchanged.
+    const uint64_t pin_bytes = shared_held_ ? core::ram_padded(shared_region_bytes_) : est_ram_bytes;
     uint64_t ram_floor = platform::effective_ram_reserve(hm, ram_reserve, true) + plan_extra + tier_extra +
-                         (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
+                         (homes_.ram > 0 ? core::pin_tracking_bytes(pin_bytes) : 0);
     // What the tiers' plans add up to against the free RAM the machine showed: a split's tiers plan one after another
     // against the same RAM, and the load commits the sum, so a sum past the free RAM runs the guard down mid-load
     const uint64_t planned_before = reads.planned_ram_bytes;
