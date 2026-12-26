@@ -8,9 +8,12 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -123,7 +126,8 @@ int main() {
     if (fd < 0) return 1;
 
     float* h_rows = nullptr;
-    CHECK(cudaMallocHost((void**) &h_rows, (size_t) kDim * sizeof(float)) == cudaSuccess);
+    CHECK(cudaMallocHost((void**) &h_rows, 2 * (size_t) kDim * sizeof(float)) == cudaSuccess);
+    if (!h_rows) return 1;
 
     auto make_spec = [&](int dev, bool keep_homes, const char* name) {
         core::ExpertTierSpec sp;
@@ -149,6 +153,44 @@ int main() {
         return sp;
     };
 
+    // A synthetic tier whose last file expert lies beyond EOF: a failed read must never become a resident blob.
+    {
+        auto spec = make_spec(0, false, "test-failed-demand-read");
+        spec.n_layers = 1;
+        spec.layers.resize(1);
+        const uint64_t offset = data.size() - (kExperts - 1) * blob;
+        spec.layers.front().offset = offset;
+        spec.diag_tier_ram = 4;
+        spec.diag_tier_vram = 2;
+        spec.diag_tier_frozen = true;
+        core::ExpertTier tier(spec);
+        core::LoadPlan plan;
+        core::Loader loader;
+        const bool open = tier.open({}, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
+        CHECK(open);
+        if (!open) return 1;
+        const auto resident = [&] {
+            int count = 0;
+            for (int e = 0; e < kExperts; ++e) count += tier.pinned_blob(0, e) != nullptr;
+            return count;
+        };
+        const int before = resident(), bad = kExperts - 1, good = kExperts - 2;
+        core::ExpertTier::Lookup lk;
+        CHECK(before > 0 && tier.lookup(0, &bad, 1, lk, err) && lk.reading[0]);
+        float x[kDim] = {};
+        std::fill_n(h_rows, kDim, -123.f);
+        CHECK(!tier.run_reading_cpu(0, x, lk, nullptr, nullptr, nullptr, h_rows, err));
+        CHECK(std::all_of(h_rows, h_rows + kDim, [](float v) { return v == -123.f; }));
+        CHECK(tier.pinned_blob(0, bad) == nullptr && resident() == before - 1);
+        const int ids[] = {good, good};
+        CHECK(tier.lookup(0, ids, 2, lk, err) && lk.reading[0] && lk.reading[1]);
+        CHECK(tier.await_reads(err) && resident() == before);
+        CHECK(lk.host[0] && lk.host[0] == lk.host[1] && std::memcmp(lk.host[0], data.data() + offset + good * blob, blob) == 0);
+    }
+
+    // The tiny tiers below reserve all but their target base from device_memory(). On a shared
+    // pool the default RAM floor would be charged on top, leaving no room even for one slot.
+    platform::set_ram_reserve(0);
     auto open_with_ext = [&](core::ExpertTier& tier, int dev, bool keep_homes) -> bool {
         CHECK(cudaSetDevice(dev) == cudaSuccess);
         uint64_t free_b = 0, total_b = 0;
@@ -177,8 +219,8 @@ int main() {
 
     // 2. Single-card homes + ext (> 128 ext slots): shrink -> grow_start -> grow_finish restores exact bytes.
     {
-        core::ExpertTier tier(make_spec(0, /*keep_homes=*/true, "grow-homes"));
-        CHECK(open_with_ext(tier, 0, /*keep_homes=*/true));
+        auto tier_p = std::make_unique<core::ExpertTier>(make_spec(0, /*keep_homes=*/true, "grow-homes")); auto& tier = *tier_p;
+        if (!open_with_ext(tier, 0, /*keep_homes=*/true)) return 1;
         const int64_t full_slots = tier.slots();
         CHECK(full_slots == kLayers * kTotalTarget);
         // Set a small claim_cap_ via begin_token(1) before shrink/grow to verify bulk restore does not hit claim_cap_.
@@ -229,10 +271,41 @@ int main() {
         }
     }
 
+    // 2b. A shift in free VRAM leaves a partial extension, closed_wanted reports the remainder, and room returning regrows it.
+    {
+        auto tier_p = std::make_unique<core::ExpertTier>(make_spec(0, /*keep_homes=*/true, "grow-partial"));
+        auto& tier = *tier_p;
+        if (!open_with_ext(tier, 0, /*keep_homes=*/true)) return 1;
+        const int64_t full_slots = tier.slots();
+        tier.shrink();
+        const int64_t base_slots = tier.slots();
+        uint64_t free_b = 0, total_b = 0;
+        std::string why;
+        CHECK(core::device_memory(-1, free_b, total_b, why));
+        const uint64_t full_ext_bytes = (uint64_t) (kTotalTarget - kBaseTarget) * one_each;
+        const uint64_t half_room = full_ext_bytes / 2;
+        if (free_b > half_room + (1ull << 20)) {
+            tier.set_free_floor((int64_t) ((free_b - half_room) >> 20));
+            tier.grow_start();
+            CHECK(tier.grow_finish());
+            const int64_t partial_slots = tier.slots();
+            CHECK(partial_slots > base_slots && partial_slots < full_slots);
+            CHECK(tier.closed_wanted(0) > 0);
+            tier.set_free_floor(-1);
+            tier.grow_start();
+            CHECK(tier.grow_finish());
+            CHECK(tier.slots() == full_slots);
+            CHECK(tier.closed_wanted(0) == 0);
+            int n_res = 0;
+            CHECK(verify_all_resident(tier, 0, data, blob, n_res));
+            CHECK(n_res == full_slots);
+        }
+    }
+
     // 3. Copies-only tier: lend_all -> reclaim(restore=false) -> grow_start -> grow_finish syncs stream-0 base zeroing.
     {
-        core::ExpertTier tier(make_spec(0, /*keep_homes=*/false, "grow-copies"));
-        CHECK(open_with_ext(tier, 0, /*keep_homes=*/false));
+        auto tier_p = std::make_unique<core::ExpertTier>(make_spec(0, /*keep_homes=*/false, "grow-copies")); auto& tier = *tier_p;
+        if (!open_with_ext(tier, 0, /*keep_homes=*/false)) return 1;
         const int64_t full_slots = tier.slots();
         CHECK(full_slots == kLayers * kTotalTarget);
         tier.shrink();
@@ -300,6 +373,173 @@ int main() {
         t1.reset();
         CHECK(cudaSetDevice(0) == cudaSuccess);
         t0.reset();
+    }
+
+    // 4b. lead_copies=true beside a peer card: descending seed_stamp and copy_first across lend/reclaim.
+    if (n_dev >= 2) {
+        uint64_t free1 = 0, total1 = 0;
+        std::string why1;
+        CHECK(cudaSetDevice(1) == cudaSuccess);
+        const bool mem1_ok = core::device_memory(-1, free1, total1, why1);
+        CHECK(cudaSetDevice(0) == cudaSuccess);
+        // The peer allocates its worker buffers before measuring expert room.
+        const uint64_t keep1 = (uint64_t) 24 * one_each + (12ull << 20);
+        if (mem1_ok && free1 > keep1) {
+            core::ExpertTierSpec sp = make_spec(0, /*keep_homes=*/false, "lead-copies");
+            sp.lead_copies = true;
+            sp.diag_tier_ram = -1;
+            sp.diag_tier_vram = kExperts;
+            sp.share_stride = blob;
+            sp.share_max_tokens = 16;
+            sp.lend_segment = core::vmm::granularity();
+            sp.peer_reserve_mib = (int) ((free1 - keep1) >> 20);
+            sp.gpus.mode = program::GpuMode::Peer;
+            sp.gpus.cards.resize(2);
+            sp.gpus.cards[0].device = 0;
+            sp.gpus.cards[1].device = 1;
+            auto tier_p = std::make_unique<core::ExpertTier>(sp); auto& tier = *tier_p;
+            core::LoadPlan plan;
+            core::ExpertTier::Reserve res;
+            bool ok = tier.open(res, h_rows, plan, err);
+            if (ok) { core::Loader loader; ok = loader.run(plan, err) && tier.attach(err); }
+            if (!ok) std::fprintf(stderr, "lead copies: %s\n", err.c_str());
+            CHECK(ok);
+            if (ok) {
+                std::vector<int> ram_only, both;
+                // locate returns the main copy first. Query peer residency independently for duplicates.
+                const auto* peer = tier.peer_for(0);
+                for (int e = 0; e < kExperts; ++e) {
+                    if (!tier.locate(0, e).dev) continue;
+                    if (peer && peer->has(0, e)) both.push_back(e);
+                    else ram_only.push_back(e);
+                }
+                CHECK(!ram_only.empty() && !both.empty());
+                if (ram_only.size() >= 2) {
+                    const int32_t pair[] = {ram_only[0], ram_only[1]};
+                    uint64_t rec[2]{};
+                    tier.stamps_of(0, pair, 2, rec);
+                    CHECK(rec[0] > rec[1]);
+                }
+                for (int e : both) {
+                    const int32_t id = e;
+                    tier.begin_token();
+                    core::ExpertTier::Lookup lk;
+                    CHECK(tier.lookup(0, &id, 1, lk, err));
+                }
+                tier.settle();
+                uint64_t free_b = 0, total_b = 0;
+                std::string why;
+                CHECK(core::device_memory(-1, free_b, total_b, why));
+                const int64_t before = tier.slots();
+                const uint64_t want = (free_b > tier.free_floor() ? free_b - tier.free_floor() : 0) + sp.lend_segment;
+                CHECK(tier.lend(want));
+                CHECK(tier.slots() < before);
+                int kept0 = 0, ram_kept = 0;
+                for (int e = 0; e < kExperts; ++e) kept0 += tier.locate(0, e).dev != nullptr;
+                for (int e : ram_only) ram_kept += tier.locate(0, e).dev != nullptr;
+                CHECK(ram_kept == std::min<int>((int) ram_only.size(), kept0));
+                CHECK(tier.reclaim(err, /*restore=*/true));
+                CHECK(tier.slots() == before);
+            }
+        }
+    }
+
+    // 4c. ExpertTier::tune_share preserves explicit asymmetric per-card peer_reserves_mib (both tight and loose).
+    if (n_dev >= 2) {
+        uint64_t free1 = 0, total1 = 0;
+        std::string why1;
+        CHECK(cudaSetDevice(1) == cudaSuccess);
+        const bool mem1_ok = core::device_memory(-1, free1, total1, why1);
+        CHECK(cudaSetDevice(0) == cudaSuccess);
+        constexpr uint64_t kShareStride = 4ull << 20;
+        constexpr int kShareTokens = 4096;
+        prefill::PeerShare::Dims ref_base;
+        ref_base.n_embd = kDim;
+        ref_base.n_ff = kDim;
+        ref_base.group_bytes = (size_t) kShareStride * (size_t) ref_base.launch_experts;
+        ref_base.act_bytes = prefill::mmq::q8_bytes(kShareTokens, kDim);
+        ref_base.max_tokens = kShareTokens;
+        ref_base.max_rows = (int64_t) kShareTokens * 4;
+        ref_base.n_expert = kExperts;
+        const uint64_t base_peer = prefill::PeerShare::peer_bytes(ref_base);
+        // Leave enough room for open_plain + base PeerShare + peer slots, with < acc_keep (84 MiB) above tight_mib.
+        const uint64_t headroom = base_peer + (64ull << 20) + (uint64_t) kExperts * one_each;
+        if (mem1_ok && free1 > headroom + (256ull << 20)) {
+            const int tight_mib = (int) ((free1 - headroom) >> 20);
+
+            int tight_cap = 0, loose_cap = 0;
+            // Tight per-card reserve {tight_mib, 64} with small scalar default 64: must not grow above base_peer.
+            {
+                core::ExpertTierSpec sp = make_spec(0, /*keep_homes=*/false, "peer-reserve-tight");
+                sp.diag_tier_ram = kExperts;
+                sp.diag_tier_vram = 4;
+                sp.share_stride = kShareStride;
+                sp.share_max_tokens = kShareTokens;
+                sp.peer_reserve_mib = 64;
+                sp.peer_reserves_mib = {tight_mib, 64};
+                sp.gpus.mode = program::GpuMode::Peer;
+                sp.gpus.cards.resize(2);
+                sp.gpus.cards[0].device = 0;
+                sp.gpus.cards[1].device = 1;
+                auto tier_p = std::make_unique<core::ExpertTier>(sp); auto& tier = *tier_p;
+                core::LoadPlan plan;
+                core::ExpertTier::Reserve res;
+                bool ok = tier.open(res, h_rows, plan, err);
+                if (ok) { core::Loader loader; ok = loader.run(plan, err) && tier.attach(err); }
+                if (!ok) std::fprintf(stderr, "peer-reserve-tight: %s\n", err.c_str());
+                CHECK(ok);
+                if (ok && tier.peer_share()) {
+                    const prefill::PeerShare::Dims& td = tier.peer_share()->dims();
+                    const uint64_t tight_bytes = (uint64_t) tight_mib << 20;
+                    CHECK(td.peer_reserve_bytes == tight_bytes);
+                    CHECK(prefill::PeerShare::peer_bytes(td) <= base_peer);
+                    uint64_t f_after = 0, t_after = 0;
+                    CHECK(cudaSetDevice(1) == cudaSuccess);
+                    CHECK(core::device_memory(-1, f_after, t_after, why1));
+                    CHECK(cudaSetDevice(0) == cudaSuccess);
+                    CHECK(f_after >= tight_bytes);
+                    // Any dynamic staging estimated by stage_capacity must fit strictly above tight_bytes.
+                    tight_cap = tier.peer_share()->stage_capacity(kShareTokens);
+                    const int rpb = td.stage_experts > 0 ? td.stage_experts : td.launch_experts;
+                    const int extra_bufs = std::max(0, tight_cap / rpb - td.stage_bufs);
+                    CHECK((uint64_t) extra_bufs * (uint64_t) td.group_bytes <= f_after - tight_bytes);
+                }
+            }
+            // Flipped asymmetric list {64, tight_mib} with high scalar default tight_mib: peer 0 uses 64 MiB and grows.
+            {
+                core::ExpertTierSpec sp = make_spec(0, /*keep_homes=*/false, "peer-reserve-loose");
+                sp.diag_tier_ram = kExperts;
+                sp.diag_tier_vram = 4;
+                sp.share_stride = kShareStride;
+                sp.share_max_tokens = kShareTokens;
+                sp.peer_reserve_mib = tight_mib;
+                sp.peer_reserves_mib = {64, tight_mib};
+                sp.gpus.mode = program::GpuMode::Peer;
+                sp.gpus.cards.resize(2);
+                sp.gpus.cards[0].device = 0;
+                sp.gpus.cards[1].device = 1;
+                auto tier_p = std::make_unique<core::ExpertTier>(sp); auto& tier = *tier_p;
+                core::LoadPlan plan;
+                core::ExpertTier::Reserve res;
+                bool ok = tier.open(res, h_rows, plan, err);
+                if (ok) { core::Loader loader; ok = loader.run(plan, err) && tier.attach(err); }
+                if (!ok) std::fprintf(stderr, "peer-reserve-loose: %s\n", err.c_str());
+                CHECK(ok);
+                if (ok && tier.peer_share()) {
+                    const prefill::PeerShare::Dims& td = tier.peer_share()->dims();
+                    CHECK(td.peer_reserve_bytes == (64ull << 20));
+                    CHECK(prefill::PeerShare::peer_bytes(td) > base_peer);
+                    CHECK(td.stage_bufs == 4 && td.launch_rows == 4096);
+                    uint64_t f_after = 0, t_after = 0;
+                    CHECK(cudaSetDevice(1) == cudaSuccess);
+                    CHECK(core::device_memory(-1, f_after, t_after, why1));
+                    CHECK(cudaSetDevice(0) == cudaSuccess);
+                    CHECK(f_after >= (64ull << 20));
+                    loose_cap = tier.peer_share()->stage_capacity(kShareTokens);
+                    CHECK(tight_cap < loose_cap);
+                }
+            }
+        }
     }
 
     // 5-7. Multi-class bin-packing (D2D BFS relocation), homes-mode isolation, plan_ext_classes rank_off,
@@ -396,7 +636,7 @@ int main() {
             sp.diag_tier_vram = kExperts;
             sp.keep_homes = false;
             sp.lend_segment = core::vmm::granularity();
-            core::ExpertTier tier(sp);
+            auto tier_p = std::make_unique<core::ExpertTier>(sp); auto& tier = *tier_p;
             core::LoadPlan plan;
             std::string err;
             core::ExpertTier::Reserve res;
@@ -447,7 +687,7 @@ int main() {
             if (first_empty > 0 && first_empty < 32) {
                 sp.n_layers = first_empty + 1;
                 sp.layers.assign((size_t) sp.n_layers, mlayers.front());
-                core::ExpertTier loan(sp);
+                auto loan_p = std::make_unique<core::ExpertTier>(sp); auto& loan = *loan_p;
                 core::LoadPlan load;
                 core::Loader loader;
                 if (loan.open(res, h_rows, load, err) && loader.run(load, err) && loan.attach(err)) {
@@ -503,7 +743,7 @@ int main() {
             res.homes = free_b - (12 * sm_layer + sm_layer / 2);
             res.beside_homes = 0;
             res.modules = 0;
-            core::ExpertTier tier(sp);
+            auto tier_p = std::make_unique<core::ExpertTier>(sp); auto& tier = *tier_p;
             core::LoadPlan plan;
             std::string err;
             bool ok = tier.open(res, h_rows, plan, err);
@@ -568,7 +808,7 @@ int main() {
             res.copies = free_b - (24 * sm_layer + sm_layer / 2);
             res.beside_homes = 0;
             res.modules = 0;
-            core::ExpertTier tier(sp);
+            auto tier_p = std::make_unique<core::ExpertTier>(sp); auto& tier = *tier_p;
             core::LoadPlan plan;
             std::string err;
             bool ok = tier.open(res, h_rows, plan, err);
@@ -620,7 +860,7 @@ int main() {
             res.copies = free_b - (19ull << 20);
             res.beside_homes = free_b - (28ull << 20);
             res.modules = 0;
-            core::ExpertTier tier(sp);
+            auto tier_p = std::make_unique<core::ExpertTier>(sp); auto& tier = *tier_p;
             core::LoadPlan plan;
             bool ok = tier.open(res, h_rows, plan, err);
             if (ok) { core::Loader loader; ok = loader.run(plan, err) && tier.attach(err); }

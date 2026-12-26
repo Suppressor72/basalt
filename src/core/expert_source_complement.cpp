@@ -24,7 +24,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <filesystem>
 #include <sstream>
 #include <limits>
 #include <map>
@@ -56,25 +55,14 @@ basalt::platform::HostMemory total_host_memory(const basalt::platform::HostMemor
 
 namespace {
 
-uint64_t fnv1a_bytes(uint64_t h, const void* data, size_t n) {
-    const auto* p = static_cast<const uint8_t*>(data);
-    for (size_t i = 0; i < n; ++i) {
-        h ^= p[i];
-        h *= 1099511628211ull;
-    }
-    return h;
-}
-
 uint64_t complement_fingerprint(const std::string& path, uint64_t file_off, uint64_t bytes,
                                 const std::vector<uint64_t>& offsets) {
-    std::error_code ec;
-    const auto canon = std::filesystem::weakly_canonical(path, ec);
-    const std::string p = ec ? path : canon.string();
     uint64_t h = 14695981039346656037ull;
-    h = fnv1a_bytes(h, p.data(), p.size());
-    h = fnv1a_bytes(h, &file_off, sizeof(file_off));
-    h = fnv1a_bytes(h, &bytes, sizeof(bytes));
-    if (!offsets.empty()) h = fnv1a_bytes(h, offsets.data(), offsets.size() * sizeof(uint64_t));
+    h = mix_canonical_path(h, path);
+    h = fnv1a64(reinterpret_cast<const uint8_t*>(&file_off), sizeof(file_off), h);
+    h = fnv1a64(reinterpret_cast<const uint8_t*>(&bytes), sizeof(bytes), h);
+    if (!offsets.empty())
+        h = fnv1a64(reinterpret_cast<const uint8_t*>(offsets.data()), (uint64_t) offsets.size() * sizeof(uint64_t), h);
     return h;
 }
 
@@ -552,8 +540,8 @@ bool FileExpertSource::plan_cache_complement(
             for (int64_t layer = 0; layer < n_layers_; ++layer)
                 for (int64_t expert = 0; expert < n_expert_; ++expert) {
                     uint64_t extent_off = blob_off_at(layer, expert), extent_bytes = blob_bytes_at(layer, expert);
-                    fingerprint = fnv1a_bytes(fingerprint, &extent_off, sizeof(extent_off));
-                    fingerprint = fnv1a_bytes(fingerprint, &extent_bytes, sizeof(extent_bytes));
+                    fingerprint = fnv1a64(reinterpret_cast<const uint8_t*>(&extent_off), sizeof(extent_off), fingerprint);
+                    fingerprint = fnv1a64(reinterpret_cast<const uint8_t*>(&extent_bytes), sizeof(extent_bytes), fingerprint);
                 }
         }
         if (!try_shared(region_bytes, fingerprint) && !shared_canonical)
@@ -694,7 +682,7 @@ bool FileExpertSource::plan_cache_complement(
             }
     }
     // Canonical sharing backs the additional-GPU experts too, so the finish report counts none as file-read.
-    pending_complement_ = PendingComplement{0, false, note, pin, pin_t0, alloc_s, read_bytes, lend, n_slots,
+    pending_complement_ = PendingComplement{0, false, note, pin_t0, alloc_s, read_bytes, lend, n_slots,
                                             lend_from_slot,
                                             (shared_canonical && complement_shared_.valid()) ? size_t{0} : additional_gpu_pairs.size(),
                                             arena != nullptr && pin, register_arena, std::move(bounds)};
@@ -805,7 +793,7 @@ uint64_t FileExpertSource::pin_pending() const {
     const PendingComplement& pc = pending_complement_;
     if (!pc.pin_after_reads || !pc.register_arena) return 0;
     if (complement_shared_.valid()) return complement_shared_.capacity();
-    return !complement_allocation_.allocation_pinned() ? complement_allocation_.capacity() : 0;
+    return complement_allocation_.needs_registration() ? complement_allocation_.capacity() : 0;
 }
 
 void FileExpertSource::release_complement() {
@@ -831,7 +819,6 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
     err.clear();
     const PendingComplement& pc = pending_complement_;
     const std::string& note = pc.note;
-    const bool pin = pc.pin;
     const bool lend = pc.lend;
     const int64_t n_slots = pc.n_slots, lend_from_slot = pc.lend_from_slot;
     if (!unbuffered && !should_keep_page_cache(mapped_bytes_))
@@ -841,7 +828,7 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
     // Refilling a lent slot reads its expert through the view again, except where the complement backs it (canonical backs every expert).
     basalt::platform::ram_guard_reclaim_view(base_, mapped_bytes_);
     basalt::log::info("basalt", "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.0f s%s%s",
-                 complement_pinned_ ? "mapped pinned" : pin ? "locked resident" : "pageable resident",
+                 complement_pinned_ ? "mapped pinned" : complement_locked_ ? "locked resident" : "pageable resident",
                  (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - pc.pin_t0).count(),
                  note.empty() ? "" : "; ", note.c_str());
