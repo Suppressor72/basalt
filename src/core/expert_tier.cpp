@@ -42,6 +42,10 @@ ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 
 ExpertTier::~ExpertTier() {
     const core::OnDevice on(device_);
+    if (ram_backing_.joinable()) {   // a start that failed before land_ram()
+        ram_backing_stop_ = true;
+        ram_backing_.join();
+    }
     drain_direct_pending();
     std::string read_err;
     await_reads(read_err);   // the reads write into the RAM tier or staging ring freed below
@@ -70,6 +74,7 @@ ExpertTier::~ExpertTier() {
         if (l < ram_pins_.size()) core::unpin_ram(ram_[l], ram_pins_[l]);
     }
     ram_allocations_.clear();
+    (void) core::vmm::release_range(ram_range_, ram_range_bytes_);
     if (shared_held_) {   // after the unpins above: the registrations name the shared mapping
         shared_ram_.close();
         shared_held_ = false;
@@ -457,8 +462,6 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         basalt::log::warn(s_.area.c_str(), "the main card's homes in layers with per-expert sizes stay fixed, which slows decode: to follow use they need %.1f GiB of "
                           "RAM for the other experts, %llu MiB more than there is", (double) swap_ram_bytes / 1073741824.0,
                           (unsigned long long) ((swap_ram_bytes - swap_ram_room + 1048575) / 1048576));
-    // What the tiers' plans add up to against the free RAM the machine showed: a split's tiers plan one after another
-    // against the same RAM, and the load commits the sum, so a sum past the free RAM runs the guard down mid-load
     const uint64_t planned_before = reads.planned_ram_bytes;
     reads.planned_ram_bytes += est_ram_bytes;
     if (reads.planned_ram_bytes > free_raw)
@@ -691,10 +694,8 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
 
     if (!load_ram(reads, err)) return false;
-    uint64_t committed_vmm = 0;
-    for (const core::RamAllocation& a : ram_allocations_)
-        if (a.allocation_pinned()) committed_vmm += a.capacity();
-    const uint64_t deduct = std::min(est_ram_bytes, committed_vmm);
+    // Only spans committed synchronously are already deducted from free RAM when the next stage sizes its tier.
+    const uint64_t deduct = std::min(est_ram_bytes, committed_ram());
     reads.planned_ram_bytes = reads.planned_ram_bytes > deduct ? reads.planned_ram_bytes - deduct : 0;
     if (homes_.file > 0 && (cover_ > 0 || direct_vram_ssd_)) {
         // An automatically sized split stage or peer tier can use all the RAM above the reserve. Ask for refills
@@ -912,6 +913,40 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
     if (!share->open(main_dev, dev, d, err)) return false;
     shares_.push_back(std::move(share));
     return true;
+}
+
+std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
+    int dev = device_;
+    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    std::vector<CardSlots> out{{dev, slots(), (uint64_t) (cache_.mapped_bytes() + ext_.mapped_bytes()) - lent_bytes_}};
+    for (const auto& p : peers_)
+        if (p) out.push_back({p->device(), p->cache().slots(), (uint64_t) p->cache().mapped_bytes()});
+    return out;
+}
+
+uint64_t ExpertTier::ram_bytes() const {
+    if (ram_.empty() || cover_ <= 0) return 0;
+    uint64_t n = 0;
+    for (int l = 0; l < n_layers_; ++l) n += ram_span(l);
+    return n;
+}
+
+int64_t ExpertTier::gpu_slots() const {
+    int64_t n = slots();
+    for (const auto& p : peers_)
+        if (p) n += p->cache().slots();
+    return n;
+}
+
+void ExpertTier::expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups) {
+    if (!map_.is_open()) map_.open(n_layers_, n_expert_);
+    pair_home.clear();
+    for (int l = 0; l < n_layers_; ++l)
+        for (int e = 0; e < n_expert_; ++e) {
+            const Source s = locate(l, e);
+            pair_home.push_back((uint8_t) (s.dev ? ExpertHome::Vram : s.peer ? ExpertHome::Peer : s.pinned ? ExpertHome::Ram : ExpertHome::File));
+        }
+    map_.take(lookups);
 }
 
 program::ExpertSpill ExpertTier::spill() const {
