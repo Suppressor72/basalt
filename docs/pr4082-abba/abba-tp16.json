@@ -1,0 +1,26 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "/mnt/chia/llm-models/Mistral-5-Nano-Preview-MXFP4.basalt",
+      "alias": "Mistral-5-Nano-Preview-MXFP4",
+      "gpu": "1,2",
+      "gpu-mode": "tensor",
+      "kv": "int8",
+      "max-context": 524288,
+      "max-running": 16,
+      "reasoning-budget-tokens": 0
+    }
+  ],
+  "engine": {
+    "pool-workers": 8,
+    "reproducible": true,
+    "diag-tier-frozen": true,
+    "diag-tier-ram": 256,
+    "diag-tier-vram": 250
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8093
+  }
+}
