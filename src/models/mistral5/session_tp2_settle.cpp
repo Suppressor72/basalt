@@ -29,6 +29,8 @@ namespace bk = basalt::kernels;
 bool Session::settle_tp2(int64_t pos, std::string& err) {
     if (pos == 0) {
         batch_logits_ = nullptr;
+        win_inplace_ = false;
+        win_conv_inplace_ = false;
         win_rows_ = 0; mtp_next_ = 0; div_win_ = div_ready_ = false, mtp_exact_ = -1;
         const size_t conv_b = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
         m_.tp_worker().run_pair(
