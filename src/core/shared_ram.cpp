@@ -4,6 +4,7 @@
 #include "basalt/core/pinned.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/clock.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/shared_memory.hpp"
 
 #include <atomic>
@@ -61,8 +62,8 @@ bool wait_for_ready(Header* hdr, const char* label) {
 
 uint64_t mix_canonical_path(uint64_t h, const std::string& path) {
     std::error_code ec;
-    const auto canon = std::filesystem::weakly_canonical(path, ec);
-    const std::string p = ec ? path : canon.string();
+    const auto canon = std::filesystem::weakly_canonical(platform::fs_path(path), ec);
+    const std::string p = ec ? path : platform::fs_utf8(canon);
     return fnv1a64(reinterpret_cast<const uint8_t*>(p.data()), (uint64_t) p.size(), h);
 }
 

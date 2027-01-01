@@ -6,6 +6,7 @@
 #include "basalt/core/expert_source.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
 
@@ -128,13 +129,15 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
 bool check_profile_save_path(const std::string& path, const std::string& model, std::string& err) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (!fs::exists(model, ec)) {
+    const fs::path model_path = platform::fs_path(model);
+    if (!fs::exists(model_path, ec)) {
         err = "--expert-profile-save cannot verify model file " + model;
         return false;
     }
     for (const auto& output : {path, path + ".tmp"}) {
-        if (!fs::exists(output, ec) && !ec) continue;
-        if (!ec && fs::equivalent(output, model, ec)) {
+        const fs::path output_path = platform::fs_path(output);
+        if (!fs::exists(output_path, ec) && !ec) continue;
+        if (!ec && fs::equivalent(output_path, model_path, ec)) {
             err = "--expert-profile-save must not overwrite the model";
             return false;
         }
@@ -174,7 +177,7 @@ bool write_expert_profile(const std::string& path, const std::string& model, int
                              (uint32_t) ranked.size()};
     if (!check_profile_save_path(path, model, err)) return false;
     const std::string tmp = path + ".tmp";
-    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    std::FILE* f = platform::open_file_utf8(tmp, "wb");
     if (f == nullptr) {
         err = "write_expert_profile: cannot create " + tmp;
         return false;
@@ -184,10 +187,9 @@ bool write_expert_profile(const std::string& path, const std::string& model, int
               (pairs.empty() || std::fwrite(pairs.data(), 2, pairs.size(), f) == pairs.size()) &&
               std::fwrite(table.data(), 4, table.size(), f) == table.size();
     ok = (std::fclose(f) == 0) && ok;
-    std::error_code ec;
-    if (ok) std::filesystem::rename(tmp, path, ec);   // replaces an existing file (MoveFileEx / rename(2))
-    if (!ok || ec) {
-        std::filesystem::remove(tmp, ec);
+    if (ok) ok = platform::rename_replace(tmp, path);   // replaces an existing file (MoveFileEx / rename(2))
+    if (!ok) {
+        platform::remove_file(tmp);
         err = "write_expert_profile: cannot write " + path;
         return false;
     }

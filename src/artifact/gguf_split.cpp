@@ -1,8 +1,8 @@
 // src/artifact/gguf_split.cpp - the shards of a split model (gguf_split.hpp).
 #include "basalt/artifact/gguf_split.hpp"
+#include "basalt/platform/file.hpp"
 
 #include <cstdio>
-#include <fstream>
 #include <stdexcept>
 #include <utility>
 
@@ -29,9 +29,11 @@ std::vector<std::string> gguf_split_paths(const std::string& any) {
         std::snprintf(num, sizeof num, "%05d", i);
         std::string p = any;
         p.replace(at - 5, 5, num);
-        if (!std::ifstream(p, std::ios::binary))
+        std::FILE* f = platform::open_file_utf8(p, "rb");
+        if (f == nullptr)
             throw std::runtime_error("missing model shard " + p + " (shard " + std::to_string(i) + " of " +
                                      std::to_string(n) + "; is the download complete?)");
+        std::fclose(f);
         out.push_back(std::move(p));
     }
     return out;

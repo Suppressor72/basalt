@@ -6,18 +6,15 @@
 
 #include "basalt/core/trace.hpp"
 #include "basalt/platform/clock.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <exception>
-#include <filesystem>
-#include <fstream>
 
 namespace basalt::core::trace {
-
-namespace fs = std::filesystem;
 
 namespace {
 
@@ -271,9 +268,7 @@ void Recorder::write_dump(const std::string& reason, std::string& path, std::str
         if (e.t0_ns >= cutoff) win.push_back(e);
     }
     std::stable_sort(win.begin(), win.end(), [](const Event& a, const Event& b) { return a.t0_ns < b.t0_ns; });
-    std::error_code ec;
-    fs::create_directories(dir_, ec);
-    if (ec) { err = "cannot create " + dir_ + ": " + ec.message(); return; }
+    if (!platform::make_dirs(dir_)) { err = "cannot create " + dir_; return; }
     const int pid = (int) basalt::platform::process_id();
     const std::string json = chrome_json(win.data(), win.size(), pid, reason.c_str(), window_s_, dropped());
     // the name leads with the epoch ms zero-padded to 13 digits, then the pid and a per-process sequence number:
@@ -287,30 +282,31 @@ void Recorder::write_dump(const std::string& reason, std::string& path, std::str
     path = dir_ + "/" + dump_name;
     const std::string tmp = path + ".tmp";
     {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) { err = "cannot open " + tmp + " for writing"; return; }
-        f.write(json.data(), (std::streamsize) json.size());
-        f.close();
-        if (!f) {
+        std::FILE* f = platform::open_file_utf8(tmp, "wb");
+        if (f == nullptr) { err = "cannot open " + tmp + " for writing"; return; }
+        const bool wrote = json.empty() || std::fwrite(json.data(), 1, json.size(), f) == json.size();
+        const bool closed = std::fclose(f) == 0;
+        if (!wrote || !closed) {
             err = "writing " + tmp + " failed";
-            std::error_code e2;
-            fs::remove(tmp, e2);
+            platform::remove_file(tmp);
             return;
         }
     }
-    fs::rename(tmp, path, ec);
-    if (ec) {
-        err = "cannot move the dump into place: " + ec.message();
-        std::error_code e2;
-        fs::remove(tmp, e2);
+    if (!platform::rename_replace(tmp, path)) {
+        err = "cannot move the dump into place";
+        platform::remove_file(tmp);
         path.clear();
         return;
     }
+    std::vector<platform::DirFile> files;
     std::vector<std::string> names;
-    for (fs::directory_iterator it(dir_, ec), end; !ec && it != end; it.increment(ec)) {
-        const std::string name = it->path().filename().string();
-        if (name.rfind("basalt-trace-", 0) == 0 && name.size() > 5 && name.compare(name.size() - 5, 5, ".json") == 0)
-            names.push_back(name);
+    if (platform::list_files(dir_, files)) {
+        for (const auto& f : files) {
+            const std::string& name = f.name;
+            if (name.rfind("basalt-trace-", 0) == 0 && name.size() > 5 &&
+                name.compare(name.size() - 5, 5, ".json") == 0)
+                names.push_back(name);
+        }
     }
     std::sort(names.begin(), names.end());   // the leading fixed-width epoch ms makes the name order the time order
     // the newest 20 stay - the `error` ones their own newest 3 -, ...
@@ -327,8 +323,7 @@ void Recorder::write_dump(const std::string& reason, std::string& path, std::str
         size_t& extra = is_err[i] ? extra_err : extra_other;
         if (extra == 0) continue;
         if (names[i] == dump_name) continue;   // ... but never the dump just written, whatever the sort says
-        std::error_code e2;
-        fs::remove(fs::path(dir_) / names[i], e2);
+        platform::remove_file(dir_ + "/" + names[i]);
         --extra;
     }
 }

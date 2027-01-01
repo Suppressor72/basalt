@@ -329,8 +329,10 @@ bool sync_fd(int fd) {
     return h != INVALID_HANDLE_VALUE && FlushFileBuffers(h) != 0;
 }
 
-namespace {
 std::filesystem::path fs_path(const std::string& utf8) { return std::filesystem::path(to_wide_path(utf8)); }
+std::string fs_utf8(const std::filesystem::path& p) { return to_utf8(p.c_str()); }
+
+namespace {
 std::string fs_name(const std::filesystem::path& p) { return to_utf8(p.filename().wstring().c_str()); }
 }  // namespace
 
@@ -524,8 +526,10 @@ bool sync_fd(int fd) {
     return ::fdatasync(fd) == 0;
 }
 
-namespace {
 std::filesystem::path fs_path(const std::string& utf8) { return std::filesystem::path(utf8); }
+std::string fs_utf8(const std::filesystem::path& p) { return p.string(); }
+
+namespace {
 std::string fs_name(const std::filesystem::path& p) { return p.filename().string(); }
 }  // namespace
 

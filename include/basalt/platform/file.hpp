@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -37,6 +38,13 @@ std::wstring to_wide_path(const std::string& utf8);
 /// UTF-16 back to UTF-8, for a name the OS hands out. Empty when the name cannot be read or is not representable.
 std::string to_utf8(const wchar_t* w);
 #endif
+
+/// Converts a UTF-8 path string to `std::filesystem::path` (UTF-16 and long-path prefixed on Windows, unchanged on
+/// POSIX).
+std::filesystem::path fs_path(const std::string& utf8);
+
+/// Converts a `std::filesystem::path` back to UTF-8 (via UTF-16 on Windows, unchanged on POSIX).
+std::string fs_utf8(const std::filesystem::path& p);
 
 /// Opens `path` as `mode` spells it ("rb", "wb", "ab"). nullptr on failure. `mode` is passed through as given: text
 /// or binary stays the caller's choice, because the serve protocol and the dump files depend on which one they get.
