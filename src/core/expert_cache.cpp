@@ -15,7 +15,6 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <filesystem>
 #include <limits>
 #include <utility>
 #include <cstring>
@@ -127,22 +126,19 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
 }
 
 bool check_profile_save_path(const std::string& path, const std::string& model, std::string& err) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    const fs::path model_path = platform::fs_path(model);
-    if (!fs::exists(model_path, ec)) {
+    if (!platform::path_exists(model)) {
         err = "--expert-profile-save cannot verify model file " + model;
         return false;
     }
     for (const auto& output : {path, path + ".tmp"}) {
-        const fs::path output_path = platform::fs_path(output);
-        if (!fs::exists(output_path, ec) && !ec) continue;
-        if (!ec && fs::equivalent(output_path, model_path, ec)) {
+        std::string query_err;
+        if (!platform::path_exists(output, &query_err) && query_err.empty()) continue;
+        if (query_err.empty() && platform::files_equivalent(output, model, &query_err)) {
             err = "--expert-profile-save must not overwrite the model";
             return false;
         }
-        if (ec) {
-            err = "--expert-profile-save cannot verify " + output + ": " + ec.message();
+        if (!query_err.empty()) {
+            err = "--expert-profile-save cannot verify " + output + ": " + query_err;
             return false;
         }
     }

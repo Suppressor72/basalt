@@ -16,7 +16,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -39,12 +38,16 @@ std::wstring to_wide_path(const std::string& utf8);
 std::string to_utf8(const wchar_t* w);
 #endif
 
-/// Converts a UTF-8 path string to `std::filesystem::path` (UTF-16 and long-path prefixed on Windows, unchanged on
-/// POSIX).
-std::filesystem::path fs_path(const std::string& utf8);
+/// Whether `path` exists on disk. Returns false when missing or on query error (when `err` is non-null, it is cleared
+/// when no error occurred and set to the OS error message otherwise).
+bool path_exists(const std::string& path, std::string* err = nullptr);
 
-/// Converts a `std::filesystem::path` back to UTF-8 (via UTF-16 on Windows, unchanged on POSIX).
-std::string fs_utf8(const std::filesystem::path& p);
+/// Whether `a` and `b` refer to the same file on disk. Returns false on mismatch or on query error (when `err` is
+/// non-null, it is cleared when no error occurred and set to the OS error message otherwise).
+bool files_equivalent(const std::string& a, const std::string& b, std::string* err = nullptr);
+
+/// Weakly canonical form of `path` in UTF-8. Returns false on query error, leaving `out` unchanged.
+bool canonical_path(const std::string& path, std::string& out);
 
 /// Opens `path` as `mode` spells it ("rb", "wb", "ab"). nullptr on failure. `mode` is passed through as given: text
 /// or binary stays the caller's choice, because the serve protocol and the dump files depend on which one they get.

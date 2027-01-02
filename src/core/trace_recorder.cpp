@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <exception>
 
 namespace basalt::core::trace {
@@ -273,8 +274,10 @@ void Recorder::write_dump(const std::string& reason, std::string& path, std::str
     const std::string json = chrome_json(win.data(), win.size(), pid, reason.c_str(), window_s_, dropped());
     // the name leads with the epoch ms zero-padded to 13 digits, then the pid and a per-process sequence number:
     // the name order is the time order, and two dumps never share a name
-    const uint64_t epoch_ms = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
-                                  std::chrono::system_clock::now().time_since_epoch()).count();
+    std::timespec ts{};
+    const uint64_t epoch_ms = std::timespec_get(&ts, TIME_UTC) == TIME_UTC
+        ? (uint64_t) ts.tv_sec * 1000ull + (uint64_t) (ts.tv_nsec / 1000000)
+        : (uint64_t) platform::file_time_now() * 1000ull;
     char stamp[24];
     std::snprintf(stamp, sizeof stamp, "%013llu", (unsigned long long) epoch_ms);
     const std::string dump_name = std::string("basalt-trace-") + stamp + "-" + std::to_string(pid) + "-" +
