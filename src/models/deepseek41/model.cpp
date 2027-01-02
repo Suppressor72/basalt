@@ -657,7 +657,10 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     set_diag_tier(req.diag_tier_ram, req.diag_tier_vram);
     set_tiers(req);
     {
-        const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kDeepseek41Reserve.mib, 0);
+        // each session's window graphs are captured after the tier fills the card, and no plan line counts them:
+        // leave capture room per session (128 MiB a session, capped) above the reserve
+        const int reserve_floor = std::min(2048, 128 * std::max(req.sessions, 1));
+        const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kDeepseek41Reserve.mib, reserve_floor);
         program::log_vram_reserve("basalt deepseek41", reserve);
         tiers_.vram_reserve_mib = reserve.mib;
     }
