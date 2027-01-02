@@ -428,7 +428,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 return self._static(asset, types[ext], cache)
             if path == "/openapi.json":                          # the API's own document; inert without a client, like the page
                 build = router.build()
-                return self._json(200, openapi_spec(build["version"] if build else None))
+                extra = getattr(shared, "session_headers", ()) or ()
+                headers = (*extra, *self.SESSION_HEADERS, *self.CODEX_SESSION_HEADERS)
+                spec = openapi_spec(build["version"] if build else None, keyed=bool(shared.api_key),
+                                    one_name=router.one_name, session_headers=headers)
+                spec["paths"] = {p: ops for p, ops in spec["paths"].items() if _serves(p, surface)}
+                return self._json(200, spec)
             if path in ("/docs", "/redoc"):
                 return self._html(docs_page(path).encode())
             if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key

@@ -1,4 +1,5 @@
 """The OpenAPI document and the /docs and /redoc pages: what a client reads of the server's API."""
+import ast
 import json
 import unittest
 import urllib.error
@@ -11,7 +12,8 @@ from jsonschema import Draft202012Validator, ValidationError
 from serve.api import openapi
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
-from serve.handler import POST_ONLY_PATHS, serve
+from serve.handler import serve
+from serve.handler_routes import MODEL_PATHS, POST_ONLY_PATHS
 from serve.service import Service
 from serve.tests.test_loading import GatedEngine
 from serve.tests.test_startup import Up
@@ -20,13 +22,26 @@ from serve.util.text import ByteTokenizer
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ROOT / "serve/chat_template.jinja"
 
-# What the document names: every POST route of the server, the model list and one model, the tokenizer, the
-# server's own figures and the controls. A route added without a word in the document fails the drift check.
-COVERED = set(POST_ONLY_PATHS) | {
-    "/v1/models", "/v1/models/{model}", "/health", "/metrics", "/props", "/slots", "/status", "/v1/status",
-    "/v1/load", "/v1/unload", "/sleep", "/wake", "/pause", "/v1/vram", "/v1/trace", "/v1/cache/clear",
-    "/v1/answer_now", "/apply-template",
-}
+
+def public_routes():
+    """Check literal dispatch branches as well as the partial method tables. Exclude UI routes and aliases."""
+    private = {"", "/api-monitor", "/openapi.json", "/docs", "/redoc", "/models", "/api/health",
+               "/load", "/unload", "/models/load", "/models/unload", "/api/monitor", "/api/monitor/clear",
+               "/api/logs", "/api/logs/stream", "/api/state/stream", "/api/pricing", "/api/totals-reset",
+               "/api/docs/search", "/api/docs/read", "/api/salty/config", "/api/salty/propose", "/api/salty/save"}
+    routes = {("post", path) for path in POST_ONLY_PATHS | MODEL_PATHS}
+    routes.add(("get", "/v1/models/{model}"))
+    tree = ast.parse((ROOT / "serve/handler.py").read_text(encoding="utf-8"))
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.FunctionDef) or fn.name not in ("do_GET", "do_POST"):
+            continue
+        for test in ast.walk(fn):
+            if not (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name) and test.left.id == "path"):
+                continue
+            for node in ast.walk(test.comparators[0]):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value not in private:
+                    routes.add((fn.name[3:].lower(), node.value))
+    return routes
 
 
 def _refs(node, seen):
@@ -62,8 +77,7 @@ class Spec(unittest.TestCase):
 
     def test_the_spec_covers_the_routes(self):
         s = openapi.spec()
-        self.assertTrue(COVERED <= set(s["paths"]), sorted(COVERED - set(s["paths"])))
-        self.assertTrue(set(s["paths"]) <= COVERED, sorted(set(s["paths"]) - COVERED))
+        self.assertEqual(public_routes(), {(method, path) for path, ops in s["paths"].items() for method in ops})
         for path, ops in s["paths"].items():
             for method, op in ops.items():
                 self.assertIn("operationId", op, f"{method} {path}")
@@ -193,6 +207,10 @@ class ModelDiscovery(Up):
         return body
 
     def test_discovery_before_and_after_the_checks(self):
+        self.assertEqual(self.response("/health", 503)["status"], "starting")
+        for name in ("ChatRequest", "MessagesRequest", "CountTokensRequest", "ResponsesRequest"):
+            self.assertIn("model", self.spec["components"]["schemas"][name]["required"])
+        self.assertNotIn("model", self.spec["components"]["schemas"]["TemplateRequest"]["required"])
         self.assertEqual(
             self.response("/v1/models")["data"][0]["status"]["value"], "starting"
         )

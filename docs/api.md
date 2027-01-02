@@ -7,12 +7,24 @@ then have no UI to draw). The browser checks the scripts and stylesheet against 
 `serve/api/openapi.py`. When updating a UI version, refresh its hashes from the matching npm package and
 check that both pages still render.
 
-- The document names the generation routes (`/v1/chat/completions`, `/v1/completions`, `/v1/completions/stream`,
+Fetch the document from the port you will call. With separate web and API ports each document lists only the
+operations on that listener. Both include `/health`. The security requirements reflect whether a key is configured.
+When the server has a single model name, chat, Messages and Responses can omit `model`.
+
+- Together the documents cover the generation routes (`/v1/chat/completions`, `/v1/completions`, `/v1/completions/stream`,
   `/v1/messages` and `/v1/messages/count_tokens`, `/v1/responses`), the model list (`/v1/models`, `/v1/models/{model}`), the
   tokenizer (`/tokenize`, `/detokenize`), the server's own figures (`/health`, `/metrics`, `/props`, `/slots`,
   `/status`, `/v1/status`) and the controls (`/v1/load`, `/v1/unload`, `/sleep`, `/wake`, `/pause`, `/v1/vram`,
   `/v1/trace`, `/v1/cache/clear`, `/v1/answer_now`), with the llama.cpp and KoboldCpp compatibility routes
-  (`/apply-template`, `/api/v1/generate`, `/api/extra/generate/stream`, `/api/extra/tokencount`).
+  (`/apply-template`, `/api/v1/generate`, `/api/extra/generate/stream`, `/api/extra/tokencount`, `/api/extra/version`).
+- For KoboldCpp generation, send `prompt`, use `max_length` for the output limit and pass stop strings as
+  `stop_sequence`, for example `{"prompt":"Hello","stop_sequence":["END"]}`. The OpenAI field `stop` has no effect here.
+- A streaming media type describes the wire body as a string. Basalt's `x-event-schema` describes each decoded SSE
+  JSON payload. Skip comments and handle the final `[DONE]` marker separately on Chat and raw completions.
+  On `/v1/completions/stream`, `x-first-line-schema` describes the NDJSON settings and `x-next-line-schema` each
+  subsequent input chunk. With `"stream":false` the response is one JSON object containing the text, chunks and usage.
+- On a full queue (429) or temporary unavailability (503), honor `Retry-After` when present. Once streaming has
+  begun, check for errors in the event stream even when the HTTP status is 200.
 - When the engine reports timings, `/v1/responses` includes `timings` next to `usage` in a plain reply.
   In a stream, `timings` sits next to `response` on the `response.completed` or `response.incomplete` event.
 - On `/v1/chat/completions` and `/apply-template`, limit the functions offered this turn with
