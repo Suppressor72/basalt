@@ -15,6 +15,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/model/split_hooks.hpp"
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
@@ -173,6 +174,8 @@ public:
     int batch_rows() const { return deepseek41::window_rows(sessions()); }
     /// What the flags ask of the expert tiers.
     const model::LoadRequest& tiers() const { return tiers_; }
+    /// The VRAM reserve with its per-session floor (the definition in model.cpp).
+    program::VramReserve vram_reserve(const model::LoadRequest& req) const;
     void set_tiers(const model::LoadRequest& req) { tiers_ = req; }
     /// The CUDA device the dense tensors live on.
     int device() const { return device_; }

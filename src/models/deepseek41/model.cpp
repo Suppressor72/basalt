@@ -128,6 +128,13 @@ DsModel::~DsModel() {
     if (experts_fd_ >= 0) platform::close_fd(experts_fd_);
 }
 
+program::VramReserve DsModel::vram_reserve(const model::LoadRequest& req) const {
+    // Keep a minimum VRAM reserve for window graphs captured after expert placement: 128 MiB per session, capped
+    // at 2048 MiB. The plan counts the first session; the captures are not in it.
+    const int floor_mib = std::min(2048, 128 * std::max(req.sessions, 1));
+    return program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kDeepseek41Reserve.mib, floor_mib);
+}
+
 bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     // dense tensors to the device; the token embedding and the Engram table stay in the file
     uint64_t total = 0;
@@ -657,10 +664,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     set_diag_tier(req.diag_tier_ram, req.diag_tier_vram);
     set_tiers(req);
     {
-        // each session's window graphs are captured after the tier fills the card, and no plan line counts them:
-        // leave capture room per session (128 MiB a session, capped) above the reserve
-        const int reserve_floor = std::min(2048, 128 * std::max(req.sessions, 1));
-        const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kDeepseek41Reserve.mib, reserve_floor);
+        const program::VramReserve reserve = vram_reserve(req);
         program::log_vram_reserve("basalt deepseek41", reserve);
         tiers_.vram_reserve_mib = reserve.mib;
     }

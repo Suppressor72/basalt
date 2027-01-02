@@ -69,9 +69,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     m.gpus_ = req.gpus;
     m.tier_lo_ = {0, 0};
     m.tier_n_ = {g.n_layers, g.n_layers};
-    // the reserve floor the load takes (model.cpp): capture room per session above it
-    const int reserve_floor = std::min(2048, 128 * std::max(req.sessions, 1));
-    const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kDeepseek41Reserve.mib, reserve_floor);
+    const program::VramReserve reserve = m.vram_reserve(req);
     m.tiers_.vram_reserve_mib = reserve.mib;
     const int64_t want = ask.context > 0 ? ask.context : ctxp_default();
     p.kv = ask.kv;

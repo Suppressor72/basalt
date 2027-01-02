@@ -127,7 +127,9 @@ slots beside them adapt. The engine logs which at the start; no flag.
 - **VRAM:** the tier is sized once, at the start, and its size does not change while serving: a prompt borrows slots inside that
   total and gives the same number back. `--expert-cache` is a count per all layers (divided by the layer count): honoured exactly,
   or the start is refused with one line (what fits, the free VRAM, the reserve); `auto` takes what fits. `--vram-reserve-mib` or
-  `POST /v1/vram` sets what stays free and plans the size again once, from the free memory then. The caches, prompts and images
+  `POST /v1/vram` sets what stays free and plans the size again once, from the free memory then. The reserve a start takes
+  is at least 128 MiB per session, at most 2048 MiB: each session's window graphs are captured after the tier is sized, and
+  that room is left for them. The caches, prompts and images
   take the tier's copies first (homes stay) and halve their chunks to fit above the reserve.
   `--vision dynamic` has no card memory at rest: a request's pictures borrow the encoder's weights and work buffers from the tier's copies
   beside the homes (all the copies when those do not hold them), and the tier takes them back and refills them when the pictures are read.
